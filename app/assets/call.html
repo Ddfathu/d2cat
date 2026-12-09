@@ -1,0 +1,787 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>d2cat call</title>
+<style>
+html,body{margin:0;height:100%;color:#e9edef;font-family:system-ui,sans-serif;overflow:hidden;background:#0b141a}
+#bg{position:absolute;inset:0;background:linear-gradient(180deg,#1f2c34 0%,#0b141a 70%)}
+#vRemote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;display:none}
+#vLocal{position:absolute;right:14px;bottom:118px;width:104px;height:148px;object-fit:cover;border-radius:14px;background:#222;z-index:3;display:none;box-shadow:0 4px 18px rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.25)}
+#hud{position:absolute;left:0;right:0;top:0;padding:52px 20px 0;text-align:center;z-index:4}
+#peerName{font-size:26px;font-weight:700;text-shadow:0 1px 6px rgba(0,0,0,.6)}
+#state{font-size:15px;color:#cfd8dc;margin-top:6px;text-shadow:0 1px 4px rgba(0,0,0,.6)}
+#avatarWrap{position:absolute;left:0;right:0;top:24vh;text-align:center;z-index:2}
+#avatar{width:132px;height:132px;border-radius:50%;margin:0 auto;display:flex;align-items:center;justify-content:center;font-size:56px;font-weight:700;color:#fff;background:linear-gradient(145deg,#00a884,#075e54);box-shadow:0 10px 34px rgba(0,0,0,.5)}
+#bar{position:absolute;left:0;right:0;bottom:0;z-index:5;padding:18px 10px 30px;display:flex;justify-content:center;align-items:flex-end;gap:14px;background:linear-gradient(0deg,rgba(0,0,0,.55),transparent)}
+.cbtn{width:56px;height:56px;border-radius:50%;border:none;font-size:24px;background:rgba(255,255,255,.16);color:#fff;cursor:pointer;backdrop-filter:blur(2px)}
+.cbtn.off{background:#c0392b;opacity:.92}
+.cbtn.on{background:#00a884}
+#btnEnd{width:64px;height:64px;border-radius:50%;border:none;background:#e01e26;color:#fff;font-size:28px;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.5)}
+#btnEnd span{display:inline-block;transform:rotate(135deg)}
+.lbl{font-size:10px;color:#cfd8dc;text-align:center;margin-top:4px}
+.ctl{display:flex;flex-direction:column;align-items:center}
+</style></head><body>
+<div id="bg"></div>
+<!-- v0.3.10: elemen AUDIO khusus buat track suara remote. Sampai
+     v0.3.9 suara remote menumpang elemen <video> vRemote yang
+     display:none di mode voice — di WebView Android itu jalur
+     putar yang rapuh. Sekarang: audio → aRemote (play() eksplisit,
+     hasilnya dicatat), video → vRemote, masing-masing stream
+     berisi track sejenisnya saja (tidak ada putar ganda). -->
+<audio id="aRemote" autoplay></audio>
+<video id="vRemote" autoplay playsinline></video>
+<video id="vLocal" autoplay playsinline muted></video>
+<div id="avatarWrap"><div id="avatar">?</div></div>
+<div id="hud"><div id="peerName"></div><div id="state">Menyiapkan...</div></div>
+<div id="bar">
+  <div class="ctl"><button class="cbtn" id="btnMute">🎤</button><div class="lbl">Bisukan</div></div>
+  <div class="ctl"><button class="cbtn" id="btnSpk">🔊</button><div class="lbl">Speaker</div></div>
+  <div class="ctl" id="ctlCam"><button class="cbtn" id="btnCam">📷</button><div class="lbl">Kamera</div></div>
+  <div class="ctl" id="ctlFlip"><button class="cbtn" id="btnFlip">🔄</button><div class="lbl">Balik</div></div>
+  <div class="ctl"><button id="btnEnd"><span>📞</span></button><div class="lbl">Tutup</div></div>
+</div>
+<script>
+// Salurkan checkpoint + error halaman ini ke Log aplikasi (bridge
+// D2cat.log) — error JS di WebView tidak boleh senyap lagi.
+function L(m){ try { if (D2cat.log) D2cat.log(m); } catch(e){} }
+window.onerror = function(msg, src, line){ L("window.onerror: " + msg + " (baris " + line + ")"); };
+var cfg = JSON.parse(D2cat.cfg());
+var offerFromBridge = D2cat.offer();
+L("call.html mulai: peer=@" + cfg.peer + " mode=" + cfg.mode + " role=" + cfg.role);
+// v0.3.10: jaga lapis dua — halaman ini tidak boleh hidup buat
+// panggilan ke akun SENDIRI (guard utama ada di initiateCall APK;
+// ini pengaman kalau ada jalur lain yang membuka halaman call).
+if (cfg.me && cfg.peer && String(cfg.me).replace(/^@+/, "").trim().toLowerCase() === String(cfg.peer).replace(/^@+/, "").trim().toLowerCase()) {
+  L("DIBLOKIR: peer adalah akun sendiri (@" + cfg.me + ") — halaman call ditutup");
+  setTimeout(function(){ try { D2cat.done(); } catch(e){} }, 300);
+  throw new Error("self-call blocked");
+}
+var ws = null, pc = null, localStream = null, pendingIce = [];
+var muted = false, camOff = false, speakerOn = false, facing = "user";
+var timerInt = null, callSecs = 0, connected = false;
+// ---- v0.3.4: ketahanan panggilan ----
+// started: startCaller/startAnswerer sudah jalan (auth-ok sesudah
+// reconnect TIDAK boleh mengulang pembuatan PC). ended: panggilan
+// memang selesai (user/peer menutup) — reconnect + restart berhenti.
+var started = false, ended = false;
+var wsRetry = 0, pingInt = null;
+var restartN = 0, discTimer = null;
+// v0.3.13: mode EFEKTIF PC yang sedang hidup (diisi newPc dari
+// useRelay) — nentuin ambang restart dini: relay 4 dtk, langsung
+// 8 dtk. Bukan sekadar saklar cfg.relay: fallback TURN-gagal
+// (policy "all") itu panggilan langsung dan diperlakukan begitu.
+var pcRelayMode = false;
+var stateTrail = [];
+function trail(s){ stateTrail.push(s); if (stateTrail.length > 14) stateTrail.shift(); }
+var STUN_ONLY = [{ urls: "stun:stun.l.google.com:19302" }];
+var iceList = STUN_ONLY, icePromise = null;
+var $ = function(id){ return document.getElementById(id); };
+function setState(t){ $("state").textContent = t; }
+$("peerName").textContent = "@" + cfg.peer;
+$("avatar").textContent = (cfg.peer || "?").charAt(0).toUpperCase();
+if (cfg.mode !== "video") { $("ctlCam").style.display = "none"; $("ctlFlip").style.display = "none"; }
+function setSpeaker(on){
+  speakerOn = on;
+  $("btnSpk").className = "cbtn" + (on ? " on" : "");
+  try { if (D2cat.setSpeaker) D2cat.setSpeaker(on); } catch(e) {}
+}
+// WA: video call default speaker, voice call default earpiece
+setSpeaker(cfg.mode === "video");
+function startTimer(){
+  if (timerInt) return;
+  callSecs = 0;
+  timerInt = setInterval(function(){
+    callSecs++;
+    var m = Math.floor(callSecs / 60), s = callSecs % 60;
+    setState((m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s);
+  }, 1000);
+}
+function stopTimer(){ if (timerInt) { clearInterval(timerInt); timerInt = null; } }
+function send(o){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+// ---- iceServers: STUN + TURN dari /api/turn (v0.3.4) ----
+// Media UDP-only mati di jalur CGNAT yang galak; endpoint server
+// meng-mint kredensial TURN Cloudflare (udp + tcp + turns TLS:443)
+// berumur pendek. Gagal ambil (offline/503) → STUN-only seperti dulu
+// — KECUALI mode relay (v0.3.8): di sana gagal ambil berarti mati
+// total, jadi fetchIce berjuang 3x dan newPc menolak policy "relay"
+// tanpa TURN (fallback "all" + log keras, bukan PC mati senyap).
+// v0.3.5: /api/turn juga meng-mint kredensial coturn VPS (IP unicast
+// polos — BUKAN anycast Cloudflare, jadi bisa dijangkau dari egress
+// Worker/tunnel; turns-nya masuk lewat port 443 nginx SNI). Toggle
+// "Paksa Relay (TCP)" di layar utama (cfg.relay) menyalakan
+// iceTransportPolicy:"relay" supaya jalur tanpa UDP langsung pakai
+// relay TCP/TLS tanpa menunggu kandidat mati satu-satu.
+// v0.3.11: saklar itu sekarang KETAT beneran (pilihan user
+// 2026-12-09 12:44 — "Bikin saklarnya TCP beneran"): policy "relay"
+// saja tidak cukup, karena kaki HP→TURN yang menang selama ini
+// justru relay/UDP (browser milih yang tercepat). Pas cfg.relay ON,
+// daftar dari /api/turn DISARING ke TURN tcp/tls SAJA sebelum PC
+// dibangun (filterStrictTcp) — media mustahil lewat kaki UDP;
+// policy "relay" jadi kunci keduanya.
+function httpBase(){
+  return cfg.ws.replace(/^wss:/, "https:").replace(/^ws:/, "http:").replace(/\/ws([?#].*)?$/, "");
+}
+function iceNote(){
+  var kinds = [];
+  iceList.forEach(function(e){
+    var us = Array.isArray(e.urls) ? e.urls : [e.urls];
+    us.forEach(function(u){
+      if (!u) return;
+      if (u.indexOf("turns:") === 0) kinds.push("turns-tls");
+      else if (u.indexOf("turn:") === 0) kinds.push(u.indexOf("transport=tcp") >= 0 ? "turn-tcp" : "turn-udp");
+      else kinds.push("stun");
+    });
+  });
+  return kinds.join(",");
+}
+// v0.3.11: saring daftar iceServers ke TURN TCP/TLS saja.
+// Pertahankan URL bila: turns: (TLS — selalu TCP), atau turn:
+// dengan transport=tcp eksplisit. turn: tanpa transport=tcp itu
+// UDP (default RFC 7065) → buang + hitung. stun: → buang diam-diam
+// (di bawah policy "relay" kandidat srflx memang dibuang browser;
+// menyisakannya cuma mengaburkan bukti di Log). Entri yang URL-nya
+// habis tersaring dibuang utuh; username/credential ikut entri
+// yang bertahan.
+function filterStrictTcp(list){
+  var dropped = 0, out = [];
+  (list || []).forEach(function(e){
+    if (!e || e.urls == null) return;
+    var wasArr = Array.isArray(e.urls);
+    var us = wasArr ? e.urls : [e.urls];
+    var kept = [];
+    us.forEach(function(u){
+      if (!u) return;
+      if (u.indexOf("turns:") === 0) kept.push(u);
+      else if (u.indexOf("turn:") === 0) {
+        if (u.indexOf("transport=tcp") >= 0) kept.push(u);
+        else dropped++;
+      }
+    });
+    if (kept.length) {
+      var c = {};
+      for (var k in e) c[k] = e[k];
+      c.urls = wasArr ? kept : kept[0];
+      out.push(c);
+    }
+  });
+  return { list: out, dropped: dropped };
+}
+var turnOk = false;
+function fetchIceOnce(timeoutMs){
+  return new Promise(function(resolve){
+    var done = false;
+    function fin(list, note){
+      if (done) return; done = true;
+      resolve({ list: list, note: note });
+    }
+    var to = setTimeout(function(){ fin(null, "ambil TURN timeout"); }, timeoutMs);
+    try {
+      fetch(httpBase() + "/api/turn", { headers: { "Authorization": "Bearer " + cfg.token } })
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        clearTimeout(to);
+        if (d && d.ok && Array.isArray(d.iceServers) && d.iceServers.length) {
+          fin([{ urls: "stun:stun.l.google.com:19302" }].concat(d.iceServers), "STUN+TURN dari server");
+        } else {
+          fin(null, "TURN tidak tersedia di server (" + ((d && d.error) || "?") + ")");
+        }
+      })
+      .catch(function(e){ clearTimeout(to); fin(null, "fetch /api/turn gagal"); });
+    } catch(e) { clearTimeout(to); fin(null, "fetch tidak tersedia"); }
+  });
+}
+function fetchIce(){
+  if (icePromise) return icePromise;
+  icePromise = (async function(){
+    // v0.3.8: mode relay TANPA daftar TURN = RTCPeerConnection
+    // "relay" berisi NOL server relay — ICE tidak akan pernah
+    // nyambung dan UI menggantung di "Menyambungkan…" selamanya
+    // (terbukti di harness: fetch gagal/timeout → PC relay+STUN-only).
+    // Jadi pas saklar relay ON, ambil /api/turn WAJIB berhasil:
+    // coba sampai 3x, timeout per percobaan 8 dtk. turnOk menentukan
+    // apakah newPc boleh menerapkan policy "relay".
+    var attempts = cfg.relay ? 3 : 1;
+    for (var i = 1; i <= attempts; i++) {
+      var r = await fetchIceOnce(cfg.relay ? 8000 : 5000);
+      if (r.list) {
+        iceList = r.list;
+        // v0.3.11: mode TCP ketat — saring SEBELUM "iceServers
+        // siap" dicatat, jadi baris itu menampilkan daftar FINAL
+        // yang benar-benar masuk ke PC. turnOk dihitung dari
+        // daftar tersaring: TURN tcp/tls habis = relay tak bisa
+        // dipakai → jalur fallback keras di newPc yang bicara.
+        if (cfg.relay) {
+          var f = filterStrictTcp(iceList);
+          iceList = f.list;
+          L("mode TCP ketat: " + f.dropped + " entri TURN UDP dibuang — sisa daftar cuma TURN tcp/tls");
+        }
+        turnOk = iceList.some(function(e){
+          var us = Array.isArray(e.urls) ? e.urls : [e.urls];
+          return us.some(function(u){ return u && (u.indexOf("turn:") === 0 || u.indexOf("turns:") === 0); });
+        });
+        L("iceServers siap: " + r.note + " [" + iceNote() + "]" + (attempts > 1 ? " (percobaan ke-" + i + ")" : ""));
+        if (cfg.relay && !turnOk) L("PERINGATAN: respons /api/turn tanpa server TURN — relay tidak bisa dipakai");
+        return;
+      }
+      L("ambil /api/turn percobaan ke-" + i + " GAGAL: " + r.note);
+      if (i < attempts) await new Promise(function(res){ setTimeout(res, 700); });
+    }
+    turnOk = false;
+    L("iceServers siap: STUN saja [" + iceNote() + "] — semua percobaan /api/turn gagal");
+  })();
+  return icePromise;
+}
+// v0.3.5 (A4): catat pasangan kandidat yang MENANG pas ICE
+// nyambung, mis. "relay/tcp" — bukti jalur mana yang benar-benar
+// dipakai. Best-effort: getStats tidak ada/gagal → diam saja.
+function logSelectedPair(){
+  try {
+    if (!pc || typeof pc.getStats !== "function") return;
+    pc.getStats().then(function(rep){
+      var pair = null;
+      rep.forEach(function(s){ if (s.type === "candidate-pair" && (s.state === "succeeded" || s.selected || s.nominated)) pair = s; });
+      if (!pair) return;
+      var lt = "?", rt = "?", pr = "?", la = "", ra = "";
+      rep.forEach(function(s){
+        if (s.id === pair.localCandidateId) { lt = s.candidateType || "?"; pr = s.protocol || pr; la = (s.address || s.ip || "?") + ":" + (s.port || "?"); }
+        if (s.id === pair.remoteCandidateId) { rt = s.candidateType || "?"; ra = (s.address || s.ip || "?") + ":" + (s.port || "?"); }
+      });
+      // v0.3.10: alamat relayed ikut dicatat — "relay/udp" saja
+      // tidak membedakan server TURN mana yang menang (Cloudflare
+      // vs coturn), padahal vonis jalur relay persis di situ.
+      L("PASANGAN KANDIDAT TERPILIH: local=" + lt + "@" + la + " remote=" + rt + "@" + ra + " proto=" + pr + " → " + lt + "/" + pr);
+      trail("pair:" + lt + "/" + pr);
+    }).catch(function(){});
+  } catch(e) {}
+}
+// v0.3.9: parse string kandidat ICE → {typ, proto, addr, port}.
+// Format: "candidate:<f> <component> <proto> <prio> <addr> <port> typ <type> …"
+var candN = 0, candKinds = {}, checkDumpDone = false;
+function candInfo(c){
+  var parts = String((c && c.candidate) || "").split(/\s+/);
+  var typ = "?";
+  var ti = parts.indexOf("typ");
+  if (ti >= 0 && parts[ti + 1]) typ = parts[ti + 1];
+  return { typ: typ, proto: (parts[2] || "?").toLowerCase(), addr: parts[4] || "?", port: parts[5] || "?" };
+}
+// v0.3.9: dump semua pasangan kandidat dari getStats (tipe lokal/
+// remote + state + nominasi). Dipanggil pas ICE failed, atau pas
+// checking kelamaan — Log sesudahnya menunjuk sendiri pasangan mana
+// yang mati dan di sisi mana.
+function logPairStates(why){
+  try {
+    if (!pc || typeof pc.getStats !== "function") return;
+    pc.getStats().then(function(rep){
+      var cands = {};
+      rep.forEach(function(s){
+        if (s.type === "local-candidate" || s.type === "remote-candidate")
+          cands[s.id] = (s.candidateType || "?") + "/" + (s.protocol || "?");
+      });
+      var n = 0;
+      rep.forEach(function(s){
+        if (s.type !== "candidate-pair") return;
+        n++;
+        L("pasangan [" + why + "]: " + (cands[s.localCandidateId] || "?") + " ↔ " + (cands[s.remoteCandidateId] || "?") +
+          " state=" + s.state + (s.nominated ? " nominated" : ""));
+      });
+      if (!n) L("pasangan [" + why + "]: TIDAK ADA candidate-pair sama sekali di getStats");
+    }).catch(function(e){ L("dump pasangan GAGAL: " + (e.message || e)); });
+  } catch(e) {}
+}
+// v0.3.10: VISIBILITAS MEDIA — baris statistik tiap 5 dtk selama
+// panggilan. Sampai v0.3.9 semua repro cuma membuktikan
+// KONEKTIVITAS (connectionState) — byte RTP tidak pernah diasersi,
+// jadi "connected tapi bisu" (HP user 2026-12-09 11:20, pair
+// relay↔relay) tidak menyisakan bukti. Baris ini bikin Log
+// berikutnya memvonis sendiri: aud out/in bergerak atau mati, plus
+// keadaan track remote + elemen audio.
+// v0.3.12: baris MEDIA diperluas + IKATAN ELEMEN JADI MANDIRI.
+// Kasus HP 2026-12-09 13:07 (strict TCP): byte tumbuh SIMETRIS
+// 73 dtk (out 107.027 / in 106.885), rtrack "live", aEl "playing"
+// — tapi tetap SENYAP. Lubang buta v0.3.10/11: getStats diukur di
+// RECEIVER PC, sedangkan elemen <audio> memutar stream yang diikat
+// SATU KALI pas ontrack. Kalau sebuah stack WebRTC mengganti track
+// receiver di tengah renegosiasi/ICE-restart TANPA ontrack ulang,
+// elemen tetap megang track lama (mati/senyap) sementara semua
+// indikator berbasis receiver tetap hijau. Repro VPS (Chromium
+// desktop) TIDAK mereproduksi swap itu — ikatan tetap benar dan
+// energi elemen hidup — jadi obatnya bukan vonis stack tertentu,
+// melainkan: ikatan TIDAK PERNAH dipercaya buta. bindRemoteAudio
+// dipakai ontrack; healRemoteBinding memverifikasi ikatan dari
+// pc.getReceivers() pas connected + tiap tick: track elemen ≠
+// track receiver aktif (atau elemen kosong / track ended) → ikat
+// ulang + play() + baris REBIND. Baris MEDIA sekarang melaporkan
+// track yang TERIKAT DI ELEMEN (bukan receiver) + LEVEL audio dari
+// getStats, jadi tangkapan senyap (lvl 0.00, byte tumbuh) vs putar
+// mati (lvl sehat, track elemen muted/ended) terbedakan dari
+// satu baris Log.
+// Format: MEDIA aud out=<B>B(lvl <x.xx>) in=<B>B(lvl <x.xx>) | rtrack=<live|muted|ended|none>#<id6> | aEl=<playing|paused>/<on|muted>
+function bindRemoteAudio(tr, why, fallbackStream){
+  var aEl = $("aRemote");
+  if (!aEl || !tr) return;
+  try { aEl.muted = false; aEl.volume = 1; } catch(err) {}
+  aEl.srcObject = (typeof MediaStream !== "undefined") ? new MediaStream([tr]) : (fallbackStream || null);
+  try {
+    tr.onunmute = function(){
+      L("track remote UNMUTE #" + String(tr.id || "?").slice(0, 6) + " — pastikan elemen memutar");
+      var p = null; try { p = aEl.play(); } catch(e) {}
+      if (p && p.catch) p.catch(function(){});
+    };
+  } catch(e) {}
+  var pr = null;
+  try { pr = aEl.play(); } catch(err) { L("aRemote.play() MELEMPAR: " + (err.message || err)); }
+  if (pr && pr.then) pr.then(function(){ L("aRemote.play() OK — audio remote diputar"); })
+    .catch(function(err){ L("aRemote.play() GAGAL: " + (err.message || err)); });
+  if (why) L("aRemote terikat ke track #" + String(tr.id || "?").slice(0, 6) + " (" + why + ")");
+}
+function boundAudioTrack(){
+  try {
+    var el = $("aRemote");
+    var so = el ? el.srcObject : null;
+    if (so && so.getAudioTracks) { var ts = so.getAudioTracks(); if (ts && ts.length) return ts[0]; }
+  } catch(e) {}
+  return null;
+}
+function receiverAudioTrack(){
+  try {
+    if (!pc || !pc.getReceivers) return null;
+    var rcvs = pc.getReceivers();
+    for (var i = 0; i < rcvs.length; i++) {
+      if (rcvs[i].track && rcvs[i].track.kind === "audio") return rcvs[i].track;
+    }
+  } catch(e) {}
+  return null;
+}
+function healRemoteBinding(why){
+  if (!pc || ended) return false;
+  var rt = receiverAudioTrack();
+  if (!rt) return false;
+  var bt = boundAudioTrack();
+  if (bt && bt.id === rt.id && bt.readyState !== "ended") return false;
+  L("aRemote REBIND (" + why + "): track elemen " + (bt ? ("#" + String(bt.id || "?").slice(0, 6) + "/" + bt.readyState) : "KOSONG") +
+    " bukan track receiver aktif #" + String(rt.id || "?").slice(0, 6) + " — ikat ulang ke receiver");
+  trail("rebind");
+  bindRemoteAudio(rt, "rebind-" + why);
+  return true;
+}
+function fmtLvl(v){ return (v == null || typeof v !== "number" || isNaN(v)) ? "?" : v.toFixed(2); }
+var mediaInt = null;
+function mediaStatsTick(){
+  if (!pc || ended || typeof pc.getStats !== "function") return;
+  // Verifikasi ikatan DULU (sinkron, murah): swap track oleh stack
+  // ketahuan di sini paling lambat 5 dtk sesudah kejadian.
+  healRemoteBinding("tick");
+  pc.getStats().then(function(rep){
+    var ao = 0, ai = 0, ol = null, il = null;
+    rep.forEach(function(s){
+      var k = s.kind || s.mediaType;
+      if (k !== "audio") return;
+      if (s.type === "outbound-rtp") { ao += s.bytesSent || 0; if (ol == null && typeof s.audioLevel === "number") ol = s.audioLevel; }
+      else if (s.type === "inbound-rtp") { ai += s.bytesReceived || 0; if (typeof s.audioLevel === "number") il = s.audioLevel; }
+      else if (s.type === "media-source" && typeof s.audioLevel === "number") ol = s.audioLevel;
+    });
+    var bt = boundAudioTrack();
+    var bs = !bt ? "none" : (bt.readyState === "ended" ? "ended" : (bt.muted ? "muted" : "live"));
+    var bid = bt ? String(bt.id || "?").slice(0, 6) : "------";
+    var el = $("aRemote");
+    var es = el ? ((el.paused ? "paused" : "playing") + "/" + (el.muted ? "muted" : "on")) : "?";
+    L("MEDIA aud out=" + ao + "B(lvl " + fmtLvl(ol) + ") in=" + ai + "B(lvl " + fmtLvl(il) + ") | rtrack=" + bs + "#" + bid + " | aEl=" + es);
+  }).catch(function(){});
+}
+function startMediaStats(){ if (!mediaInt) mediaInt = setInterval(mediaStatsTick, 5000); }
+function stopMediaStats(){ if (mediaInt) { clearInterval(mediaInt); mediaInt = null; } }
+function newPc(){
+  var conf = { iceServers: iceList };
+  // v0.3.8: policy "relay" HANYA bila daftar TURN benar-benar
+  // terambil (turnOk). Relay tanpa TURN = PC mati sebelum lahir:
+  // dilarang host/srflx tapi tidak ada server relay satu pun.
+  var useRelay = !!(cfg.relay && turnOk);
+  if (cfg.relay && !turnOk) {
+    L("PAKSA RELAY GAGAL: /api/turn tidak terambil — fallback iceTransportPolicy=all supaya panggilan tetap dicoba");
+    trail("turn-gagal-fallback-all");
+  }
+  if (useRelay) conf.iceTransportPolicy = "relay";
+  pcRelayMode = useRelay;
+  L("bikin RTCPeerConnection — iceTransportPolicy=" + (useRelay ? "relay (PAKSA RELAY)" : "all") + ((cfg.relay && !turnOk) ? " (relay GAGAL — fallback)" : ""));
+  pc = new RTCPeerConnection(conf);
+  startMediaStats();
+  // v0.3.9: VISIBILITAS KANDIDAT. Sampai v0.3.8 Log cuma tahu state
+  // ICE ("checking"…) — tidak pernah tahu kandidat apa yang digali,
+  // server TURN mana yang gagal alokasi, atau pasangan mana yang
+  // dicoba. Kasus HP 2026-12-09 10:31 (relay ON, checking abadi
+  // 13 dtk) tidak bisa divonis dari Log-nya sendiri. Sekarang:
+  // tiap kandidat lokal dicatat (tipe/proto/alamat), kandidat remote
+  // yang diterima dicatat tipenya, error penggalian (termasuk
+  // kegagalan alokasi TURN per-URL, event onicecandidateerror)
+  // dicatat, dan kalau ICE masih checking sesudah 10 dtk / failed,
+  // seluruh pasangan kandidat + state-nya di-dump dari getStats.
+  candN = 0; candKinds = {}; checkDumpDone = false;
+  pc.onicecandidate = function(e){
+    if (e.candidate) {
+      var ci = candInfo(e.candidate);
+      candN++;
+      var k = ci.typ + "/" + ci.proto;
+      candKinds[k] = (candKinds[k] || 0) + 1;
+      L("kandidat lokal: " + k + " " + ci.addr + ":" + ci.port);
+      send({type:"ice", to:cfg.peer, payload:{candidate:e.candidate.toJSON()}});
+    } else {
+      var ringkasan = Object.keys(candKinds).map(function(k){ return k + "=" + candKinds[k]; }).join(", ");
+      L("penggalian kandidat lokal SELESAI: total " + candN + (ringkasan ? " — " + ringkasan : " — KOSONG"));
+      trail("cand:" + (ringkasan || "kosong"));
+    }
+  };
+  pc.onicecandidateerror = function(e){
+    L("ICE candidate ERROR: url=" + (e.url || "?") + " kode=" + e.errorCode + " " + (e.errorText || ""));
+    trail("cand-err:" + e.errorCode);
+  };
+  pc.ontrack = function(e){
+    // v0.3.10: pisahkan per jenis track. Audio → elemen <audio>
+    // aRemote dengan play() eksplisit yang hasilnya DICATAT (dulu
+    // menumpang <video> vRemote display:none, autoplay tidak
+    // pernah diverifikasi). Video → vRemote. Tiap elemen menerima
+    // stream berisi track sejenisnya saja → tidak ada audio ganda.
+    var tr = e.track;
+    L("ontrack: kind=" + (tr && tr.kind) + " id=" + ((tr && tr.id) || "?").slice(0, 8));
+    if (tr && tr.kind === "audio") {
+      // v0.3.12: lewat helper ikatan yang sama dengan jalur
+      // penyembuhan (healRemoteBinding) — satu pintu buat semua
+      // pengikatan elemen audio, termasuk fallback stream event.
+      bindRemoteAudio(tr, "ontrack", e.streams && e.streams[0]);
+    } else {
+      $("vRemote").srcObject = (typeof MediaStream !== "undefined") ? new MediaStream([tr]) : (e.streams && e.streams[0]);
+      if (cfg.mode === "video") { $("vRemote").style.display = "block"; $("avatarWrap").style.display = "none"; }
+      var pv = null;
+      try { pv = $("vRemote").play(); } catch(err) {}
+      if (pv && pv.catch) pv.catch(function(){});
+    }
+  };
+  pc.oniceconnectionstatechange = function(){
+    if (!pc) return;
+    L("pc iceConnectionState: " + pc.iceConnectionState);
+    trail("ice:" + pc.iceConnectionState);
+  };
+  pc.onconnectionstatechange = function(){
+    if (!pc) return;
+    var st = pc.connectionState;
+    L("pc connectionState: " + st);
+    trail("pc:" + st);
+    if (st === "connected") {
+      connected = true; restartN = 0;
+      if (discTimer) { clearTimeout(discTimer); discTimer = null; }
+      ringbackStop("connected");
+      startTimer();
+      logSelectedPair();
+      // v0.3.12: connected (terutama sesudah ICE restart) = momen
+      // memverifikasi ikatan elemen audio terhadap receiver aktif.
+      healRemoteBinding("connected");
+      // v0.3.13: sinyal ke Kotlin — terapkan ulang rute speaker
+      // persis di momen pipeline audio WebView terbukti hidup
+      // (obat volume speaker pencetan pertama; CallBridge.connected
+      // di MainActivity yang menerima).
+      try { if (D2cat.connected) D2cat.connected(); } catch(e) {}
+    }
+    else if (st === "connecting") {
+      if (!connected) setState("Menyambungkan…");
+      // v0.3.9: checking yang kelamaan = vonis harus bisa dibaca
+      // dari Log TANPA menunggu panggilan mati: 10 dtk sesudah
+      // connecting mulai dan belum nyambung → dump pasangan sekali.
+      // PLUS restart DINI: repro interop VPS 2026-12-09
+      // (4 run: relay↔srflx, relay↔relay, sebelum/sesudah pangkas
+      // TURN & kredensial per-user) — percobaan ICE PERTAMA pada
+      // panggilan berbobot TURN tidak pernah mendarat: semua
+      // pasangan in-progress sampai state failed di ±15-18 dtk,
+      // dan ICE restart SELALU menyambungkan ±5 dtk sesudahnya
+      // (total ±20-25 dtk — user HP sudah menyerah di 13 dtk).
+      // Menunggu "failed" buat restart pertama membuang ±10 dtk.
+      // v0.3.13: ambang restart dini NGIKUTIN MODE PC (pcRelayMode)
+      // — relay: 4 dtk; langsung: tetap 8 dtk. Alasan relay
+      // dipangkas: vonis S6/S7/S8 (v0.3.10) membuktikan percobaan
+      // pertama mode relay TIDAK PERNAH selesai alami, jadi 4 dtk
+      // sisanya murni buang waktu (log HP user 2026-12-09 13:43:
+      // suara baru ngalir ±20 dtk sesudah offer, potongan
+      // terbesarnya stall 8 dtk ini). Mode langsung tidak
+      // disentuh: panggilan sehat terukur nyambung ±2 dtk, dan
+      // timer ini cuma menembak selagi masih "connecting" dan
+      // belum pernah connected (jaga !connected/!ended di bawah).
+      if (!checkDumpDone) {
+        checkDumpDone = true;
+        var pcRef = pc;
+        var earlyMs = pcRelayMode ? 4000 : 8000;
+        var earlySec = earlyMs / 1000;
+        var earlyWhy = pcRelayMode ? "checking>4s-dini" : "checking>8s-dini";
+        setTimeout(function(){
+          if (pc === pcRef && !connected && !ended) {
+            L("ICE masih BELUM nyambung 10 dtk sesudah connecting — dump pasangan kandidat:");
+            logPairStates("checking>10s");
+          }
+        }, 10000);
+        setTimeout(function(){
+          if (pc === pcRef && !connected && !ended && pc && pc.connectionState === "connecting") {
+            L("ICE belum nyambung " + earlySec + " dtk sesudah connecting — ICE RESTART DINI (" + (pcRelayMode ? "relay" : "langsung") + ", ambang " + earlySec + " dtk)");
+            trail("restart-dini");
+            tryIceRestart(earlyWhy);
+          }
+        }, earlyMs);
+      }
+    }
+    else if (st === "disconnected") {
+      // JANGAN langsung menyerah: disconnected sering pulih sendiri.
+      // Kasih tenggang 5 dtk, sesudah itu ICE restart.
+      setState("Media tersendat…");
+      if (!discTimer) {
+        discTimer = setTimeout(function(){
+          discTimer = null;
+          if (pc && pc.connectionState === "disconnected") tryIceRestart("disconnected>5s");
+        }, 5000);
+      }
+    }
+    else if (st === "failed") {
+      if (discTimer) { clearTimeout(discTimer); discTimer = null; }
+      logPairStates("failed");
+      tryIceRestart("failed");
+    }
+  };
+}
+function tryIceRestart(why){
+  if (ended || !pc) return;
+  if (restartN >= 3) { dropCall("media-failed", "ICE restart habis 3x, sebab terakhir: " + why); return; }
+  restartN++;
+  L("ICE RESTART #" + restartN + " (sebab: " + why + ") — kirim offer iceRestart");
+  setState("Menyambung ulang… (" + restartN + "/3)");
+  pc.createOffer({ iceRestart: true })
+  .then(function(o){ return pc.setLocalDescription(o); })
+  .then(function(){
+    send({type:"call-offer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON(), mode: cfg.mode, restart: true }});
+    L("OFFER (restart #" + restartN + ") TERKIRIM ke @" + cfg.peer);
+  })
+  .catch(function(e){ L("ICE RESTART GAGAL bikin offer: " + (e.message || e)); });
+}
+function getMedia(){
+  var wantVideo = cfg.mode === "video";
+  L("getUserMedia dipanggil: audio=true video=" + (wantVideo ? "{facingMode:" + facing + "}" : "false"));
+  return navigator.mediaDevices.getUserMedia({ audio:true, video: wantVideo ? { facingMode: facing } : false })
+    .then(function(st){
+      L("getUserMedia OK: tracks=" + st.getTracks().map(function(t){ return t.kind; }).join(","));
+      localStream = st; $("vLocal").srcObject = st;
+      if (wantVideo) $("vLocal").style.display = "block";
+      st.getTracks().forEach(function(t){ pc.addTrack(t, st); });
+    })
+    .catch(function(e){ L("getUserMedia GAGAL: " + (e.name || "") + ": " + (e.message || e)); throw e; });
+}
+function flushIce(){ pendingIce.forEach(function(c){ pc.addIceCandidate(c).catch(function(){}); }); pendingIce = []; }
+function onIce(payload){
+  if (!payload || !payload.candidate) return;
+  var ci = candInfo(payload.candidate);
+  L("kandidat remote diterima: " + ci.typ + "/" + ci.proto + " " + ci.addr + ":" + ci.port);
+  var c = new RTCIceCandidate(payload.candidate);
+  if (pc && pc.remoteDescription) pc.addIceCandidate(c).catch(function(){});
+  else pendingIce.push(c);
+}
+// ---- v0.3.13: RINGBACK "tuuut tuut" (WebAudio, khusus penelpon) ----
+// Fase memanggil/dering (offer terkirim → connected) diisi nada
+// sambung lokal 425 Hz: 1 dtk bunyi / 2 dtk diam, berulang —
+// penelpon tidak lagi menatap layar bisu. Berhenti di connected
+// (handler connectionstate) dan di dropCall (satu-satunya pintu
+// keluar panggilan: tutup lokal/peer, media gagal, layar ditutup)
+// — tidak pernah tumpang tindih audio media.
+var rbCtx = null, rbOsc = null, rbGain = null, rbTimer = null;
+function ringbackStart(){
+  if (rbCtx) return;
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { L("ringback: AudioContext tidak tersedia — lewati"); return; }
+    rbCtx = new AC();
+    if (rbCtx.resume) { try { rbCtx.resume(); } catch(e) {} }
+    rbOsc = rbCtx.createOscillator();
+    rbOsc.type = "sine";
+    rbOsc.frequency.value = 425;
+    rbGain = rbCtx.createGain();
+    rbGain.gain.value = 0;
+    rbOsc.connect(rbGain);
+    rbGain.connect(rbCtx.destination);
+    rbOsc.start();
+    var on = false;
+    var tick = function(){
+      if (!rbCtx) return;
+      on = !on;
+      try { rbGain.gain.setTargetAtTime(on ? 0.1 : 0, rbCtx.currentTime, 0.03); } catch(e) {}
+      rbTimer = setTimeout(tick, on ? 1000 : 2000);
+    };
+    tick();
+    L("ringback tuuut-tuut MULAI (425 Hz, 1 dtk bunyi / 2 dtk diam)");
+  } catch(e) {
+    L("ringback GAGAL dimulai: " + (e.message || e));
+    rbCtx = null; rbOsc = null; rbGain = null;
+  }
+}
+function ringbackStop(why){
+  if (!rbCtx) return;
+  if (rbTimer) { try { clearTimeout(rbTimer); } catch(e) {} rbTimer = null; }
+  try { if (rbOsc) rbOsc.stop(); } catch(e) {}
+  try { rbCtx.close(); } catch(e) {}
+  rbCtx = null; rbOsc = null; rbGain = null;
+  L("ringback berhenti (" + why + ")");
+}
+// Satu-satunya jalan panggilan berakhir. Sebabnya SELALU ditulis ke
+// Log dengan jejak state terakhir — screenshot Log sesudah putus
+// menunjukkan persis siapa yang membunuh panggilan ini.
+function dropCall(reason, detail){
+  if (ended) return;
+  ended = true;
+  L("PANGGILAN PUTUS: sebab=" + reason + " | " + (detail || "") + " | jejak: " + stateTrail.join(" > "));
+  ringbackStop("panggilan berakhir: " + reason);
+  stopPing(); stopTimer(); stopMediaStats();
+  if (pc) { try{ pc.close(); }catch(e){} pc = null; }
+  if (localStream) { localStream.getTracks().forEach(function(t){ t.stop(); }); localStream = null; }
+  try { if (ws) ws.close(); } catch(e){}
+  setState("Panggilan berakhir");
+  setTimeout(function(){ D2cat.done(); }, 600);
+}
+function endCall(notify){
+  if (notify) send({type:"hangup", to:cfg.peer, payload:{reason:"bye"}});
+  dropCall(notify ? "local-hangup" : "ended", notify ? "kamu menutup panggilan" : "");
+}
+function startCaller(){
+  L("startCaller: ambil iceServers, lalu bikin RTCPeerConnection + offer");
+  fetchIce().then(function(){
+    newPc();
+    return getMedia();
+  })
+  .then(function(){ return pc.createOffer(); })
+  .then(function(o){ return pc.setLocalDescription(o); })
+  .then(function(){ send({type:"call-offer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON(), mode: cfg.mode }}); L("OFFER TERKIRIM ke @" + cfg.peer + " mode=" + cfg.mode); setState("Memanggil…"); ringbackStart(); })
+  .catch(function(e){ L("startCaller GAGAL: " + (e.name || "") + ": " + (e.message || e)); setState("Media gagal: " + e.message); });
+}
+function startAnswerer(){
+  var offer = null;
+  try { offer = JSON.parse(offerFromBridge); } catch(e) {}
+  if (!offer || !offer.sdp) { L("startAnswerer: offer dari bridge KOSONG — batal"); setState("Offer tidak ada — panggilan batal"); setTimeout(function(){ D2cat.done(); }, 1200); return; }
+  L("startAnswerer: offer diterima dari bridge, mode=" + (offer.mode || "?"));
+  fetchIce().then(function(){
+    newPc();
+    return pc.setRemoteDescription(new RTCSessionDescription(offer.sdp));
+  })
+  .then(function(){ flushIce(); return getMedia(); })
+  .then(function(){ return pc.createAnswer(); })
+  .then(function(a){ return pc.setLocalDescription(a); })
+  .then(function(){ send({type:"call-answer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON() }}); L("ANSWER TERKIRIM ke @" + cfg.peer); setState("Menyambungkan…"); })
+  .catch(function(e){ L("startAnswerer GAGAL: " + (e.name || "") + ": " + (e.message || e)); setState("Jawab gagal: " + e.message); });
+}
+$("btnMute").onclick = function(){
+  if (!localStream) return;
+  muted = !muted;
+  localStream.getAudioTracks().forEach(function(t){ t.enabled = !muted; });
+  $("btnMute").className = "cbtn" + (muted ? " off" : "");
+};
+$("btnSpk").onclick = function(){ setSpeaker(!speakerOn); };
+$("btnCam").onclick = function(){
+  if (!localStream) return;
+  camOff = !camOff;
+  localStream.getVideoTracks().forEach(function(t){ t.enabled = !camOff; });
+  $("vLocal").style.display = camOff ? "none" : "block";
+  $("btnCam").className = "cbtn" + (camOff ? " off" : "");
+};
+$("btnFlip").onclick = function(){
+  if (!pc || !localStream) return;
+  facing = (facing === "user") ? "environment" : "user";
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false })
+  .then(function(st){
+    var newTrack = st.getVideoTracks()[0];
+    var sender = pc.getSenders().filter(function(s){ return s.track && s.track.kind === "video"; })[0];
+    var oldTrack = localStream.getVideoTracks()[0];
+    function swap(){
+      if (oldTrack) { localStream.removeTrack(oldTrack); oldTrack.stop(); }
+      localStream.addTrack(newTrack);
+      $("vLocal").srcObject = localStream;
+      if (camOff) { newTrack.enabled = false; }
+    }
+    if (sender) sender.replaceTrack(newTrack).then(swap).catch(function(){ swap(); });
+    else swap();
+  })
+  .catch(function(e){ setState("Balik kamera gagal: " + e.message); });
+};
+$("btnEnd").onclick = function(){
+  // v0.3.9: catat KETUKANNYA sendiri. "sebab=local-hangup" cuma bisa
+  // lahir dari sini — baris ini bikin Log masa depan tidak ambigu
+  // soal siapa yang mengakhiri panggilan.
+  L("tombol Tutup DITEKAN di halaman call — user mengakhiri panggilan");
+  endCall(true);
+};
+// ---- socket signaling (media): ping + reconnect TANPA membunuh PC ----
+// Socket ini nyaris diam selama panggilan sehat — tanpa ping, jalur
+// yang galak bisa menganggapnya mati. Ping 25 dtk bikin dia tetap
+// hidup; kalau dia putus beneran, halaman menyambung ulang + auth
+// ulang sendiri dan RTCPeerConnection DIBIARKAN tetap menyala —
+// cuma hangup eksplisit / media gagal total yang mengakhiri panggilan.
+function startPing(){
+  stopPing();
+  pingInt = setInterval(function(){ send({type:"ping"}); }, 25000);
+}
+function stopPing(){ if (pingInt) { clearInterval(pingInt); pingInt = null; } }
+function connectWs(){
+  ws = new WebSocket(cfg.ws);
+  ws.onopen = function(){ L("media socket terbuka — kirim auth media"); send({type:"auth", token:cfg.token, media:true}); startPing(); };
+  ws.onmessage = function(ev){
+    var m; try { m = JSON.parse(ev.data); } catch(e){ return; }
+    if (m.type === "pong") { return; }
+    if (m.type === "auth-ok") {
+      wsRetry = 0;
+      if (!started) {
+        started = true;
+        L("media auth-ok → mulai sebagai " + cfg.role);
+        if (cfg.role === "caller") startCaller(); else startAnswerer();
+      } else {
+        L("media auth-ok (RECONNECT) → signaling pulih, PC dibiarkan hidup state=" + (pc ? pc.connectionState : "-"));
+        if (pc && (pc.connectionState === "failed" || pc.connectionState === "disconnected")) tryIceRestart("signaling-pulih");
+      }
+    }
+    else if (m.type === "auth-error") { L("media auth-error: " + (m.error || "")); setState("Auth media gagal: " + (m.error || "")); }
+    else if (m.type === "call-answer") { if (pc) pc.setRemoteDescription(new RTCSessionDescription(m.payload.sdp)).then(flushIce).catch(function(){}); }
+    else if (m.type === "call-offer") {
+      // ICE restart dari peer di tengah panggilan: jawab sebagai
+      // renegosiasi — JANGAN bangun PC baru, jangan akhiri apa pun.
+      if (pc && started) {
+        L("call-offer (restart) dari peer — jawab renegosiasi");
+        pc.setRemoteDescription(new RTCSessionDescription(m.payload.sdp))
+        .then(function(){ flushIce(); return pc.createAnswer(); })
+        .then(function(a){ return pc.setLocalDescription(a); })
+        .then(function(){ send({type:"call-answer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON() }}); L("ANSWER (restart) TERKIRIM ke @" + cfg.peer); })
+        .catch(function(e){ L("renegosiasi GAGAL: " + (e.message || e)); });
+      } else {
+        L("call-offer diterima sebelum mulai — diabaikan");
+      }
+    }
+    else if (m.type === "ringing") { if (!connected) setState("Berdering…"); }
+    else if (m.type === "ice") { onIce(m.payload); }
+    else if (m.type === "hangup") {
+      // Hangup yang "from"-nya AKUN SENDIRI adalah artefak Hub: pas
+      // socket UTAMA akun ini putus/diganti, Hub mengabari semua
+      // socket lain milik akun yang sama (termasuk socket media ini)
+      // dengan hangup from=<diri sendiri>. Itu BUKAN peer menutup —
+      // mengikutinya berarti membunuh panggilan sehat tiap socket
+      // utama berganti. Abaikan + catat.
+      if (cfg.me && m.from && String(m.from).toLowerCase() === String(cfg.me).toLowerCase()) {
+        L("hangup DARI AKUN SENDIRI diabaikan (socket utama sendiri putus/diganti — peer tidak menutup)");
+        trail("self-hangup-diabaikan");
+        return;
+      }
+      dropCall("peer-hangup", "peer mengirim hangup, reason=" + ((m.payload && m.payload.reason) || "-"));
+    }
+    else if (m.type === "error") { setState("⚠️ " + (m.error || "")); }
+  };
+  ws.onclose = function(ev){
+    stopPing();
+    var code = (ev && typeof ev.code !== "undefined") ? ev.code : "?";
+    L("media socket TUTUP kode=" + code + " — PC TIDAK ditutup, signaling disambung ulang");
+    trail("sig-close:" + code);
+    if (ended) return;
+    var delay = Math.min(10000, 1000 * Math.pow(2, Math.min(wsRetry, 3)));
+    wsRetry++;
+    L("reconnect signaling dalam " + delay + "ms (percobaan ke-" + wsRetry + ")");
+    if (!connected) setState("Signaling putus — menyambung ulang…");
+    setTimeout(function(){ if (!ended) connectWs(); }, delay);
+  };
+  ws.onerror = function(){ L("media socket ERROR"); trail("sig-error"); };
+}
+connectWs();
+</script></body></html>

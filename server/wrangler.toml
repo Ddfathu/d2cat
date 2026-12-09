@@ -1,0 +1,19 @@
+name = "d2cat"
+main = "worker.js"
+compatibility_date = "2025-09-23"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[durable_objects.bindings]]
+name = "ACCOUNTS"
+class_name = "Accounts"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub", "Accounts"]
+
+[[kv_namespaces]]
+binding = "MEDIA"
+id = "134dc10260b746cd9222105b9bb6dfb8"

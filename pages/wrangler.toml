@@ -1,0 +1,17 @@
+name = "d2cat"
+pages_build_output_dir = "."
+compatibility_date = "2025-09-23"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+script_name = "d2cat"
+
+[[durable_objects.bindings]]
+name = "ACCOUNTS"
+class_name = "Accounts"
+script_name = "d2cat"
+
+[[kv_namespaces]]
+binding = "MEDIA"
+id = "134dc10260b746cd9222105b9bb6dfb8"

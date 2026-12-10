@@ -80,10 +80,23 @@ function mkLocalStorage() {
 }
 
 // ---------- stub WebRTC ----------
+let fakeTrackSeq = 1;
 function mkRtc(rec) {
+  // v0.3.15: perekaman replaceTrack + hook getUserMedia/replaceTrack
+  // buat tes balik kamera (seksi 12). Default null/kosong = perilaku
+  // lama persis, semua seksi sebelumnya tidak berubah.
+  rec.replaceCalls = [];
+  rec.gumHook = null;
+  rec.replaceHook = null;
   class FakeTrack {
-    constructor(kind) { this.kind = kind; this.enabled = true; }
-    stop() {}
+    constructor(kind) {
+      this.kind = kind; this.enabled = true;
+      this.id = "ft" + fakeTrackSeq++;
+      this.readyState = "live"; this.stopped = false;
+      this.facingMode = undefined;
+    }
+    stop() { this.stopped = true; this.readyState = "ended"; }
+    getSettings() { return { facingMode: this.facingMode }; }
   }
   class FakeStream {
     constructor(tracks) { this._t = tracks; }
@@ -109,7 +122,19 @@ function mkRtc(rec) {
       rec.pcs.push(this);
     }
     addTrack(t, st) { this.tracks.push(t); }
-    getSenders() { return this.tracks.map((t) => ({ track: t, replaceTrack: (nt) => Promise.resolve() })); }
+    getSenders() {
+      const self = this;
+      return this.tracks.map((t) => ({
+        track: t,
+        replaceTrack: (nt) => {
+          rec.replaceCalls.push({ from: t, to: nt });
+          if (rec.replaceHook) { const r = rec.replaceHook(nt, t); if (r) return r; }
+          const i = self.tracks.indexOf(t);
+          if (i >= 0) self.tracks[i] = nt;
+          return Promise.resolve();
+        },
+      }));
+    }
     createOffer(opts) { rec.offers++; rec.offerOpts.push(opts || null); return Promise.resolve(new FakeDesc({ type: "offer", sdp: "fake-offer-sdp" })); }
     createAnswer() { rec.answers++; return Promise.resolve(new FakeDesc({ type: "answer", sdp: "fake-answer-sdp" })); }
     setLocalDescription(d) { this.localDescription = d; return Promise.resolve(); }
@@ -138,23 +163,42 @@ function mkRtc(rec) {
     getReceivers() { return [{ track: { kind: "audio", muted: false, readyState: "live", id: "fake12audiotrack" } }]; }
     close() { this.closedFlag = true; }
   }
-  const gum = (constraints) => {
-    rec.gumCalls.push(JSON.parse(JSON.stringify(constraints)));
+  const mkStreamFor = (constraints) => {
     const tracks = [];
     if (constraints.audio) tracks.push(new FakeTrack("audio"));
-    if (constraints.video) tracks.push(new FakeTrack("video"));
-    return Promise.resolve(new FakeStream(tracks));
+    if (constraints.video) {
+      const vt = new FakeTrack("video");
+      if (typeof constraints.video === "object" && constraints.video.facingMode) vt.facingMode = constraints.video.facingMode;
+      tracks.push(vt);
+    }
+    return new FakeStream(tracks);
+  };
+  const gum = (constraints) => {
+    rec.gumCalls.push(JSON.parse(JSON.stringify(constraints)));
+    if (rec.gumHook) { const r = rec.gumHook(constraints, mkStreamFor); if (r) return r; }
+    return Promise.resolve(mkStreamFor(constraints));
   };
   return { FakePc, FakeDesc, FakeCandidate, FakeStream, gum };
 }
 
 // ---------- ekstrak script asli ----------
+// v0.3.19-fix: ekstrak dari PAGE yang SUDAH DIEVALUASI (persis byte
+// yang disajikan Worker ke browser), BUKAN teks mentah template
+// literal di worker.js. Versi lama mengiris teks mentah — escape
+// template (\s, \) di dalamnya terlihat valid, padahal sesudah
+// evaluasi template backslash-nya hilang dan regex banner jadi
+// tidak valid → script halaman mati total di browser asli sementara
+// harness 259 PASS. Sekarang harness menguji byte yang sama persis
+// dengan yang diterima browser.
 function extractPageScript() {
   const src = fs.readFileSync("/home/hatch/workspace/wacall/server/worker.js", "utf8");
-  const i = src.indexOf("<script>");
-  const j = src.indexOf("</script>", i);
+  const m = src.match(/const PAGE = (`[\s\S]*?`);/);
+  if (!m) throw new Error("PAGE tidak ketemu");
+  const page = eval(m[1]);
+  const i = page.indexOf("<script>");
+  const j = page.indexOf("</script>", i);
   if (i < 0 || j < 0) throw new Error("script PAGE tidak ketemu");
-  return src.slice(i + "<script>".length, j);
+  return page.slice(i + "<script>".length, j);
 }
 function extractCallScript() {
   const src = fs.readFileSync("/home/hatch/workspace/wacall/app/assets/call.html", "utf8");
@@ -527,10 +571,62 @@ function mkCallPage(script, cfgObj, offerStr, host, opts) {
     peer.close();
   }
 
+  // ================= (2b) v0.3.16: JEJAK MODE RELAY (paritas v0.3.13) ====
+  // Skenario panggilan relay murni direkam sebagai SATU baris JSON
+  // deterministik (konfigurasi PC, hitungan offer restart/failover,
+  // baris Log kunci, sinyal connected). Baris TRACE-RELAY-JSON ini
+  // WAJIB identik byte-per-byte pas harness dijalankan melawan
+  // call.html v0.3.13 (repo staging) — bukti mode relay
+  // mengeksekusi jalur v0.3.13 persis, bukan sekadar tes hijau.
+  // Skenario ini SENGAJA cuma memakai fitur v0.3.13 (panggilan
+  // relay + restart dini 4 dtk + connected) biar bisa jalan di
+  // kedua versi halaman.
+  {
+    const calleeName = "trpeer" + stamp;
+    const callerName = "trcall" + stamp;
+    const callee = new NodeClient(WSURL); await callee.opened;
+    callee.send({ type: "register", username: calleeName, email: calleeName + "@test.local", password: "rahasia123" });
+    await callee.waitFor((m) => m.type === "auth-ok", "trace: callee register");
+    const reg = new NodeClient(WSURL); await reg.opened;
+    reg.send({ type: "register", username: callerName, email: callerName + "@test.local", password: "rahasia123" });
+    const auth = await reg.waitFor((m) => m.type === "auth-ok", "trace: caller register");
+    reg.close();
+    const cp = mkCallPage(callScript, {
+      ws: WSURL, token: auth.token, peer: calleeName, mode: "voice", role: "caller", relay: true,
+    }, "", HOST, { fakeTimers: true, recWs: true });
+    const T = cp.timers;
+    await callee.waitFor((m) => m.type === "call-offer" && m.from === callerName, "trace: offer awal");
+    const pc = cp.rec.pcs[0];
+    pc.connectionState = "connecting"; pc.iceConnectionState = "checking";
+    pc.onconnectionstatechange();
+    T.advance(4001);
+    await callee.waitFor(
+      (m) => m.type === "call-offer" && m.payload && m.payload.restart === true,
+      "trace: restart dini relay");
+    pc.connectionState = "connected"; pc.iceConnectionState = "connected";
+    pc.onconnectionstatechange();
+    await sleep(200);
+    const offers = callee.inbox.filter((m) => m.type === "call-offer" && m.from === callerName);
+    const trace = {
+      pcs: cp.rec.pcs.map((p) => ({ policy: p.cfg.iceTransportPolicy || "all", kinds: iceKinds(p) })),
+      offersTotal: offers.length,
+      restartOffers: offers.filter((m) => m.payload && m.payload.restart === true && !m.payload.failoverTcp).length,
+      failoverOffers: offers.filter((m) => m.payload && m.payload.failoverTcp).length,
+      logRestartDini: cp.rec.logs.some((l) => l.includes("ICE RESTART DINI (relay, ambang 4 dtk)")),
+      logFailover: cp.rec.logs.some((l) => l.includes("FAILOVER TCP")),
+      connectedCalls: cp.rec.connectedCalls,
+    };
+    console.log("TRACE-RELAY-JSON " + JSON.stringify(trace));
+    ok(trace.pcs.length === 1 && trace.failoverOffers === 0 && !trace.logFailover && trace.restartOffers === 1,
+      "TRACE-RELAY: mode relay = restart dini di PC yang sama, NOL failover, NOL PC baru");
+    callee.close();
+  }
+
   // ================= (3) call.html: KETAHANAN v0.3.4 =================
   // Jam virtual + WebSocket perekam: buktikan (a) socket media putus
   // di tengah panggilan TIDAK membunuh PC dan signaling pulih
-  // sendiri, (b) disconnected>5s / failed memicu offer ICE restart,
+  // sendiri, (b) disconnected>5s memicu offer ICE restart dan
+  // failed memicu FAILOVER TCP (v0.3.16),
   // (c) socket media mengirim ping ~25 dtk, (d) hangup artefak dari
   // akun sendiri diabaikan, hangup peer beneran mengakhiri panggilan
   // dengan sebab tercatat.
@@ -603,15 +699,22 @@ function mkCallPage(script, cfgObj, offerStr, host, opts) {
     await sleep(300);
     pc.connectionState = "connected"; pc.iceConnectionState = "connected";
     pc.onconnectionstatechange();
-    // (b2) failed: restart langsung
+    // (b2) failed: v0.3.16 — PC yang mencapai "failed" percobaannya
+    // TERBUKTI mati, jadi eskalasinya sekarang FAILOVER TCP (offer
+    // ber-flag failoverTcp + PC dibangun ulang ke himpunan
+    // TCP-relay), BUKAN restart di PC yang sama. Panggilan sesudah
+    // itu hidup di PC ke-2 (pcRs2) — sisa kasus ini memakai dia.
     pc.connectionState = "failed"; pc.iceConnectionState = "failed";
     pc.onconnectionstatechange();
     const rOffer2 = await callee.waitFor(
-      (m) => m.type === "call-offer" && m.payload && m.payload.restart === true && m !== rOffer,
-      "rs: offer restart sesudah failed");
-    ok(!!rOffer2, "RS: failed → offer ICE restart langsung terkirim");
-    pc.connectionState = "connected"; pc.iceConnectionState = "connected";
-    pc.onconnectionstatechange();
+      (m) => m.type === "call-offer" && m.payload && m.payload.failoverTcp === true,
+      "rs: offer failover sesudah failed");
+    ok(!!rOffer2, "RS: failed → FAILOVER TCP langsung terkirim (v0.3.16: percobaan mati diganti jalur TCP)");
+    ok(cp.rec.pcs.length === 2 && pc.closedFlag === true,
+      "RS: failed → PC lama ditutup, PC failover (ke-2) lahir", "pcs=" + cp.rec.pcs.length);
+    const pcRs2 = cp.rec.pcs[1];
+    pcRs2.connectionState = "connected"; pcRs2.iceConnectionState = "connected";
+    pcRs2.onconnectionstatechange();
     // (d) hangup artefak dari akun sendiri (Hub mengabari socket media
     // pas socket utama akun yang sama putus) — TIDAK boleh membunuh.
     const selfSock = new NodeClient(WSURL); await selfSock.opened;
@@ -619,7 +722,7 @@ function mkCallPage(script, cfgObj, offerStr, host, opts) {
     await selfSock.waitFor((m) => m.type === "auth-ok", "rs: self socket auth");
     selfSock.send({ type: "hangup", to: callerName, payload: { reason: "peer-offline" } });
     await waitFor(() => cp.rec.logs.some((l) => l.includes("AKUN SENDIRI diabaikan")), "rs: log self-hangup diabaikan");
-    ok(cp.rec.done === 0 && !pc.closedFlag, "RS: hangup dari akun sendiri TIDAK mengakhiri panggilan");
+    ok(cp.rec.done === 0 && !pcRs2.closedFlag, "RS: hangup dari akun sendiri TIDAK mengakhiri panggilan (PC failover tetap hidup)");
     selfSock.close();
     // hangup beneran dari peer → berakhir, sebab tercatat
     callee.send({ type: "hangup", to: callerName, payload: { reason: "bye" } });
@@ -1122,8 +1225,11 @@ function mkCallPage(script, cfgObj, offerStr, host, opts) {
   // connecting, BUKAN 8 — percobaan ICE pertama mode relay tidak
   // pernah selesai alami (vonis S6/S7/S8 v0.3.10), jadi ambang
   // lama cuma membuang 4 dtk (log HP 13:43: suara baru ngalir
-  // ±20 dtk sesudah offer). (b) relay OFF: tetap 8 dtk — panggilan
-  // langsung sehat (±2 dtk) tidak boleh disentuh. (c) pas
+  // ±20 dtk sesudah offer). (b) relay OFF: v0.3.16 — tulang
+  // punggung v0.3.13 DIPULIHKAN (restart dini 8 dtk di PC yang
+  // sama; TIDAK ada failover di 4 dtk — itu regresi v0.3.14);
+  // failover TCP baru menembak pas PC "failed" (rincinya di
+  // seksi 11). (c) pas
   // connectionState jadi "connected", halaman WAJIB menembak
   // bridge D2cat.connected() — Kotlin menerapkan ulang rute
   // speaker di momen itu (obat volume speaker pencetan pertama).
@@ -1147,22 +1253,58 @@ function mkCallPage(script, cfgObj, offerStr, host, opts) {
     if (relay) ok(pc.cfg.iceTransportPolicy === "relay", label + ": PC benar-benar mode relay (premis ambang 4 dtk)");
     ok(cp.rec.oscs.some((o) => o.frequency.value === 425 && o.started),
       label + ": ringback 425 Hz bunyi selama fase dering");
-    const restarts = () => callee.inbox.filter((m) => m.type === "call-offer" && m.payload && m.payload.restart === true).length;
+    const restarts = () => callee.inbox.filter((m) => m.type === "call-offer" && m.payload && m.payload.restart === true && !m.payload.failoverTcp).length;
+    const failovers = () => callee.inbox.filter((m) => m.type === "call-offer" && m.payload && m.payload.failoverTcp === true).length;
     pc.connectionState = "connecting"; pc.iceConnectionState = "checking";
     pc.onconnectionstatechange();
-    const ambang = relay ? 4000 : 8000;
-    T.advance(ambang - 1);
-    await sleep(250);
-    ok(restarts() === 0, label + ": TIDAK ada restart sebelum ambang " + (ambang / 1000) + " dtk", "restart=" + restarts());
-    T.advance(2);
-    const rOff = await callee.waitFor(
-      (m) => m.type === "call-offer" && m.payload && m.payload.restart === true,
-      label + ": offer restart sesudah ambang");
-    ok(!!rOff, label + ": restart dini menembak TEPAT di ambang " + (ambang / 1000) + " dtk");
-    const wantLine = relay ? "ICE RESTART DINI (relay, ambang 4 dtk)" : "ICE RESTART DINI (langsung, ambang 8 dtk)";
-    ok(cp.rec.logs.some((l) => l.includes(wantLine)), label + ": baris Log restart menyebut ambang", wantLine);
-    pc.connectionState = "connected"; pc.iceConnectionState = "connected";
-    pc.onconnectionstatechange();
+    if (relay) {
+      // Mode relay TIDAK berubah dari v0.3.13: restart dini 4 dtk
+      // di PC yang sama (failover TCP tidak berlaku — sudah TCP).
+      T.advance(3999);
+      await sleep(250);
+      ok(restarts() === 0 && failovers() === 0, label + ": TIDAK ada restart sebelum ambang 4 dtk", "restart=" + restarts());
+      T.advance(2);
+      const rOff = await callee.waitFor(
+        (m) => m.type === "call-offer" && m.payload && m.payload.restart === true && !m.payload.failoverTcp,
+        label + ": offer restart sesudah ambang");
+      ok(!!rOff, label + ": restart dini menembak TEPAT di ambang 4 dtk");
+      ok(cp.rec.logs.some((l) => l.includes("ICE RESTART DINI (relay, ambang 4 dtk)")),
+        label + ": baris Log restart menyebut ambang", "ICE RESTART DINI (relay, ambang 4 dtk)");
+      pc.connectionState = "connected"; pc.iceConnectionState = "connected";
+      pc.onconnectionstatechange();
+    } else {
+      // v0.3.16: mode langsung kembali ke perilaku v0.3.13 —
+      // diam sebelum 4 dtk, di 4 dtk TIDAK ADA failover (timer
+      // buta v0.3.14 dicabut: di jalur asli user, negosiasi PC
+      // pertama yang sehat pun masih berjalan di detik itu),
+      // restart dini 8 dtk di PC YANG SAMA, dan failover TCP
+      // baru menembak pas PC mencapai "failed". Connected di PC
+      // failover tetap menembak bridge + menghentikan ringback.
+      T.advance(3999);
+      await sleep(250);
+      ok(restarts() === 0 && failovers() === 0 && cp.rec.pcs.length === 1,
+        label + ": TIDAK ada restart/failover sebelum 4 dtk", "restart=" + restarts() + " failover=" + failovers());
+      T.advance(2);
+      await sleep(250);
+      ok(restarts() === 0 && failovers() === 0 && cp.rec.pcs.length === 1,
+        label + ": di 4 dtk TIDAK ada failover (regresi v0.3.14 dicabut — negosiasi dibiarkan hidup)");
+      T.advance(4000);
+      const rOff = await callee.waitFor(
+        (m) => m.type === "call-offer" && m.payload && m.payload.restart === true && !m.payload.failoverTcp,
+        label + ": offer restart dini 8 dtk");
+      ok(!!rOff, label + ": restart dini 8 dtk menembak (perilaku v0.3.13)");
+      ok(cp.rec.pcs.length === 1, label + ": restart dini TIDAK membangun PC baru");
+      pc.connectionState = "failed"; pc.iceConnectionState = "failed";
+      pc.onconnectionstatechange();
+      const fOff = await callee.waitFor(
+        (m) => m.type === "call-offer" && m.payload && m.payload.failoverTcp === true,
+        label + ": offer failover sesudah PC failed");
+      ok(!!fOff, label + ": PC failed → FAILOVER TCP (percobaan terbukti mati baru diganti)");
+      ok(cp.rec.pcs.length === 2, label + ": PC dibangun ulang HANYA sesudah failed");
+      const pc2 = cp.rec.pcs[1];
+      pc2.connectionState = "connected"; pc2.iceConnectionState = "connected";
+      pc2.onconnectionstatechange();
+    }
     ok(cp.rec.connectedCalls >= 1, label + ": bridge D2cat.connected() terpanggil pas connected", "connectedCalls=" + cp.rec.connectedCalls);
     ok(cp.rec.audioCtxs.length >= 1 && cp.rec.audioCtxs.every((c) => c.state === "closed"),
       label + ": ringback BERHENTI pas connected (konteks audio ditutup)");
@@ -1273,6 +1415,548 @@ function mkCallPage(script, cfgObj, offerStr, host, opts) {
     ok(pb.rec.oscs.length > oscsBefore3, "NOTIF-WEB: tab kelihatan + percakapan lain terbuka → meow tetap bunyi");
     try { pb.ctx.ws.close(); } catch (e) {}
     a.close(); c.close();
+  }
+
+  // ================= (11) v0.3.14: FAILOVER TCP + TEMA WEB ====
+  // Permintaan user 2026-12-09 21:19: (a) tema gelap/terang;
+  // (b) koneksi awal (UDP/campuran) yang TERBUKTI mati →
+  // percobaan ke-2 WAJIB jalur TCP (PC dibangun ulang dengan
+  // TURN tcp/tls saja + policy relay), penerima konvergen lewat
+  // offer failoverTcp. Mode relay TIDAK berubah.
+  // v0.3.16: pemicu failover BUKAN timer 4 dtk lagi (regresi
+  // v0.3.14 — vonis A/B user: v14 TCP mati, v13 lancar) tapi
+  // state "failed" + tali panjang 12 dtk; plus penanganan glare
+  // perfect-negotiation (kasus FO-GLARE di bawah).
+  {
+    // --- tema web: statis + fungsional (label tombol + storage) ---
+    const wsrc = fs.readFileSync("/home/hatch/workspace/wacall/server/worker.js", "utf8");
+    ok(wsrc.includes(":root.light{--bg:#f0f2f5"), "TEMA-WEB: palet terang :root.light ada di CSS");
+    ok(wsrc.includes("var(--bg)") && wsrc.includes("var(--peer)") && wsrc.includes("var(--me)"),
+      "TEMA-WEB: CSS memakai variables (bg/peer/me)");
+    // halaman dengan storage yang SUDAH berisi pilihan "light":
+    // applyThemeWeb jalan pas muat — label tombol harus
+    // "🌙 Tema" (sedang terang, ketuk → gelap).
+    const themeStorage = mkLocalStorage();
+    themeStorage.setItem("d2cat-theme", "light");
+    const tp3 = (() => {
+      const rec = { gumCalls: [], pcs: [], offers: 0, answers: 0, alerts: [], offerOpts: [], fetchUrls: [], audioCtxs: [], oscs: [], gains: [], notifs: [] };
+      const rtc = mkRtc(rec);
+      const document = mkDocument();
+      const FakeAC = mkAudio(rec);
+      const sandbox = {
+        document, localStorage: themeStorage,
+        location: { protocol: "http:", host: HOST },
+        alert: (m) => rec.alerts.push(String(m)),
+        fetch: mkFetch(rec),
+        navigator: { mediaDevices: { getUserMedia: rtc.gum } },
+        WebSocket, RTCPeerConnection: rtc.FakePc, RTCSessionDescription: rtc.FakeDesc, RTCIceCandidate: rtc.FakeCandidate,
+        MediaStream: rtc.FakeStream, AudioContext: FakeAC, webkitAudioContext: FakeAC,
+        Notification: mkNotification(rec),
+        setTimeout, clearTimeout, setInterval, clearInterval, console,
+      };
+      sandbox.window = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext(pageScript, sandbox, { filename: "page-script.js" });
+      return { ctx: sandbox, doc: document, rec };
+    })();
+    ok(tp3.doc.getElementById("bTheme").textContent === "🌙 Tema",
+      "TEMA-WEB: pilihan 'light' tersimpan → label tombol 🌙 pas halaman dimuat",
+      tp3.doc.getElementById("bTheme").textContent);
+    tp3.doc.getElementById("bTheme").onclick();
+    ok(tp3.ctx.localStorage.getItem("d2cat-theme") === "dark" &&
+      tp3.doc.getElementById("bTheme").textContent === "☀️ Tema",
+      "TEMA-WEB: ketuk tombol → pilihan berbalik ke 'dark' + label ☀️");
+
+    // --- (a) CALL.HTML caller langsung: failover di 4 dtk ---
+    async function failoverCallerCase(label, opts, behave) {
+      const calleeName = "fo" + label + "peer" + stamp;
+      const callerName = "fo" + label + "call" + stamp;
+      const callee = new NodeClient(WSURL); await callee.opened;
+      callee.send({ type: "register", username: calleeName, email: calleeName + "@test.local", password: "rahasia123" });
+      await callee.waitFor((m) => m.type === "auth-ok", label + ": callee register");
+      const reg = new NodeClient(WSURL); await reg.opened;
+      reg.send({ type: "register", username: callerName, email: callerName + "@test.local", password: "rahasia123" });
+      const auth = await reg.waitFor((m) => m.type === "auth-ok", label + ": caller register");
+      reg.close();
+      const cfgObj = { ws: WSURL, token: auth.token, peer: calleeName, mode: "voice", role: "caller", me: callerName };
+      if (opts.relay) cfgObj.relay = true;
+      const cp = mkCallPage(callScript, cfgObj, "", HOST, { fakeTimers: true, recWs: true });
+      const T = cp.timers;
+      const offer1 = await callee.waitFor(
+        (m) => m.type === "call-offer" && m.from === callerName && !(m.payload && m.payload.failoverTcp),
+        label + ": offer awal");
+      ok(!!offer1, label + ": offer awal (bukan failover) terkirim");
+      const pc1 = cp.rec.pcs[0];
+      ok(!!pc1, label + ": PC pertama terbentuk");
+      await behave(cp, T, pc1, callee, callerName);
+      callee.close();
+      return cp;
+    }
+
+    // jalur macet: connecting tidak pernah jadi connected.
+    // v0.3.16: urutan eskalasi yang benar — diam di 4 dtk (timer
+    // v0.3.14 dicabut), restart dini 8 dtk di PC yang sama
+    // (v0.3.13), failover HANYA pas PC mencapai "failed".
+    {
+      const cp = await failoverCallerCase("FO1", {}, async (cp, T, pc1, callee) => {
+        ok(pc1.cfg.iceTransportPolicy !== "relay", "FO-CALLHTML: PC pertama mode langsung (policy bukan relay)");
+        const restartCount = () => callee.inbox.filter((m) => m.type === "call-offer" && m.payload && m.payload.restart === true && !m.payload.failoverTcp).length;
+        pc1.connectionState = "connecting"; pc1.iceConnectionState = "checking";
+        pc1.onconnectionstatechange();
+        T.advance(4001);
+        await sleep(200);
+        ok(cp.rec.pcs.length === 1, "FO-CALLHTML: di 4 dtk TIDAK ada PC baru (timer failover v0.3.14 dicabut)", "pcs=" + cp.rec.pcs.length);
+        ok(!callee.inbox.some((m) => m.type === "call-offer" && m.payload && m.payload.failoverTcp),
+          "FO-CALLHTML: di 4 dtk TIDAK ada offer failover (negosiasi sehat tidak dibunuh)");
+        T.advance(4000);
+        const rOff = await callee.waitFor(
+          (m) => m.type === "call-offer" && m.payload && m.payload.restart === true && !m.payload.failoverTcp,
+          "fo1: offer restart dini 8 dtk");
+        ok(!!rOff && restartCount() === 1, "FO-CALLHTML: restart dini 8 dtk menembak di PC yang sama (tulang punggung v0.3.13)");
+        ok(cp.rec.pcs.length === 1, "FO-CALLHTML: restart dini TIDAK membangun PC baru");
+        pc1.connectionState = "failed"; pc1.iceConnectionState = "failed";
+        pc1.onconnectionstatechange();
+        const fo = await callee.waitFor(
+          (m) => m.type === "call-offer" && m.payload && m.payload.failoverTcp === true,
+          "fo: offer failover sampai di peer");
+        ok(fo.payload.restart === true, "FO-CALLHTML: offer failover membawa restart:true (tidak dibaca sebagai panggilan baru)");
+        ok(cp.rec.pcs.length === 2, "FO-CALLHTML: PC dibangun ULANG sesudah failed (PC ke-2 lahir)", "pcs=" + cp.rec.pcs.length);
+        ok(pc1.closedFlag === true, "FO-CALLHTML: PC lama ditutup");
+        const pc2 = cp.rec.pcs[1];
+        ok(pc2.cfg.iceTransportPolicy === "relay", "FO-CALLHTML: PC ke-2 iceTransportPolicy=relay");
+        const k2 = iceKinds(pc2);
+        ok(!k2.turnUdp && k2.turnTcp && k2.turns443 && !k2.stun,
+          "FO-CALLHTML: PC ke-2 cuma TURN tcp/tls (nol udp, nol stun)", JSON.stringify(k2));
+        ok(cp.rec.logs.some((l) => l.includes("FAILOVER TCP")), "FO-CALLHTML: Log mencatat FAILOVER TCP");
+        ok(cp.doc.getElementById("state").textContent === "Jalur cepat gagal — beralih ke TCP…",
+          "FO-CALLHTML: baris status jujur tampil", cp.doc.getElementById("state").textContent);
+        // Pasangan failover: PENELPON tetap menggerakkan restart
+        // dini PC barunya (ambang relay 4 dtk) — tepat satu penggerak.
+        const rcBefore = restartCount();
+        pc2.connectionState = "connecting"; pc2.iceConnectionState = "checking";
+        pc2.onconnectionstatechange();
+        T.advance(4001);
+        await waitFor(() => restartCount() > rcBefore, "fo1: restart dini PC failover");
+        ok(restartCount() === rcBefore + 1, "FO-CALLHTML: PC failover penelpon mempersenjatai restart dini 4 dtk (satu penggerak)");
+      });
+    }
+    // connected SEBELUM semua ambang → failover TIDAK boleh
+    // menembak, bahkan sesudah jam melewati 8 dtk (restart dini)
+    // dan 12 dtk (tali panjang failover v0.3.16).
+    {
+      await failoverCallerCase("FO2", {}, async (cp, T, pc1, callee) => {
+        pc1.connectionState = "connecting"; pc1.iceConnectionState = "checking";
+        pc1.onconnectionstatechange();
+        T.advance(2000);
+        pc1.connectionState = "connected"; pc1.iceConnectionState = "connected";
+        pc1.onconnectionstatechange();
+        T.advance(13000);
+        await sleep(200);
+        ok(cp.rec.pcs.length === 1, "FO-TEPAT: connected di 2 dtk → TIDAK ada PC ke-2 (failover batal)");
+        ok(!callee.inbox.some((m) => m.type === "call-offer" && m.payload && m.payload.failoverTcp),
+          "FO-TEPAT: TIDAK ada offer failover sesudah connected");
+        ok(!cp.rec.logs.some((l) => l.includes("FAILOVER TCP")), "FO-TEPAT: Log bersih dari FAILOVER TCP");
+      });
+    }
+    // mode relay: TIDAK ada bangun-ulang — restart dini 4 dtk
+    // v0.3.13 di PC yang sama, persis seperti sebelumnya.
+    {
+      await failoverCallerCase("FO3", { relay: true }, async (cp, T, pc1, callee) => {
+        ok(pc1.cfg.iceTransportPolicy === "relay", "FO-RELAY: PC pertama sudah relay (premis)");
+        pc1.connectionState = "connecting"; pc1.iceConnectionState = "checking";
+        pc1.onconnectionstatechange();
+        T.advance(4001);
+        const rOff = await callee.waitFor(
+          (m) => m.type === "call-offer" && m.payload && m.payload.restart === true && !m.payload.failoverTcp,
+          "fo-relay: offer restart dini");
+        ok(!!rOff, "FO-RELAY: restart dini 4 dtk tetap menembak (perilaku v0.3.13 utuh)");
+        ok(cp.rec.pcs.length === 1, "FO-RELAY: TIDAK ada PC ke-2 — failover tidak berlaku di mode relay");
+        ok(!cp.rec.logs.some((l) => l.includes("FAILOVER TCP")), "FO-RELAY: Log bersih dari FAILOVER TCP");
+        // v0.3.16: bahkan pas PC relay mencapai "failed", jalurnya
+        // tetap ICE restart biasa v0.3.13 — cabang failover di
+        // handler failed TIDAK menyentuh mode relay sama sekali.
+        const rcRelay = () => callee.inbox.filter((m) => m.type === "call-offer" && m.payload && m.payload.restart === true && !m.payload.failoverTcp).length;
+        const rcBefore = rcRelay();
+        pc1.connectionState = "failed"; pc1.iceConnectionState = "failed";
+        pc1.onconnectionstatechange();
+        await waitFor(() => rcRelay() > rcBefore, "fo-relay: restart sesudah failed");
+        ok(rcRelay() === rcBefore + 1, "FO-RELAY: PC failed di mode relay → ICE restart biasa (BUKAN failover)");
+        ok(cp.rec.pcs.length === 1, "FO-RELAY: tetap TIDAK ada PC ke-2 sesudah failed");
+        ok(!callee.inbox.some((m) => m.type === "call-offer" && m.payload && m.payload.failoverTcp),
+          "FO-RELAY: NOL offer failover di mode relay, titik");
+      });
+    }
+    // --- (b) CALL.HTML answerer: konvergen lewat offer failover ---
+    {
+      const ansName = "foans" + stamp;
+      const peerName = "fopeer" + stamp;
+      const ansReg = new NodeClient(WSURL); await ansReg.opened;
+      ansReg.send({ type: "register", username: ansName, email: ansName + "@test.local", password: "rahasia123" });
+      const ansAuth = await ansReg.waitFor((m) => m.type === "auth-ok", "fo-ans: register");
+      ansReg.close();
+      const peer = new NodeClient(WSURL); await peer.opened;
+      peer.send({ type: "register", username: peerName, email: peerName + "@test.local", password: "rahasia123" });
+      await peer.waitFor((m) => m.type === "auth-ok", "fo-ans: peer register");
+      const offerPayload = { sdp: { type: "offer", sdp: "v=0 o=- 111 0 IN IP4 127.0.0.1" }, mode: "voice" };
+      const ap = mkCallPage(callScript, {
+        ws: WSURL, token: ansAuth.token, peer: peerName, mode: "voice", role: "answerer",
+      }, JSON.stringify(offerPayload), HOST);
+      await peer.waitFor((m) => m.type === "call-answer" && m.from === ansName, "fo-ans: answer awal");
+      ok(ap.rec.pcs.length === 1, "FO-ANS: PC pertama terbentuk dari offer awal");
+      const ansBefore = peer.inbox.filter((m) => m.type === "call-answer").length;
+      peer.send({ type: "call-offer", to: ansName, payload: { sdp: { type: "offer", sdp: "v=0 o=- 222 0 IN IP4 127.0.0.1" }, mode: "voice", restart: true, failoverTcp: true } });
+      await waitFor(
+        () => peer.inbox.filter((m) => m.type === "call-answer").length > ansBefore,
+        "fo-ans: answer failover sampai di peer");
+      // answer kedua = jawaban dari PC hasil bangun-ulang
+      await waitFor(() => ap.rec.answers >= 2, "fo-ans: createAnswer ke-2 (dari PC baru)");
+      ok(ap.rec.pcs.length === 2, "FO-ANS: penerima MEMBANGUN ULANG PC-nya (konvergen)", "pcs=" + ap.rec.pcs.length);
+      const pcA2 = ap.rec.pcs[1];
+      ok(pcA2.cfg.iceTransportPolicy === "relay", "FO-ANS: PC ke-2 penerima iceTransportPolicy=relay");
+      const kA = iceKinds(pcA2);
+      ok(!kA.turnUdp && kA.turnTcp && kA.turns443 && !kA.stun,
+        "FO-ANS: PC ke-2 penerima cuma TURN tcp/tls", JSON.stringify(kA));
+      ok(ap.rec.logs.some((l) => l.includes("FAILOVER TCP")), "FO-ANS: Log penerima mencatat FAILOVER TCP");
+      // v0.3.16: PC failover milik PENERIMA tidak mempersenjatai
+      // restart dini — penelpon satu-satunya penggerak restart
+      // pasangan failover (obat glare). Halaman ini timer ASLI:
+      // tunggu melewati ambang relay 4 dtk, pastikan NOL offer
+      // restart keluar dari penerima.
+      const ansOffersBefore = peer.inbox.filter((m) => m.type === "call-offer" && m.from === ansName).length;
+      pcA2.connectionState = "connecting"; pcA2.iceConnectionState = "checking";
+      pcA2.onconnectionstatechange();
+      await sleep(4600);
+      ok(peer.inbox.filter((m) => m.type === "call-offer" && m.from === ansName).length === ansOffersBefore,
+        "FO-ANS: penerima TIDAK menembak restart dini di PC failover (ditekan — penelpon yang menggerakkan)");
+      ok(ap.rec.logs.some((l) => l.includes("restart dini penerima DITEKAN")),
+        "FO-ANS: Log mencatat penekanan restart dini penerima");
+      peer.close();
+    }
+    // --- (b2) v0.3.16: GLARE — offer peer tiba selagi offer
+    // sendiri masih di udara (have-local-offer). Perfect
+    // negotiation: penerima SOPAN (rollback lalu jawab), penelpon
+    // TIDAK sopan (offer peer diabaikan). Tanpa ini, di browser
+    // asli setRemoteDescription melempar dan offer peer hilang —
+    // panggilan membusuk di "connecting".
+    {
+      // penerima sopan: rollback tercatat SEBELUM answer dibuat
+      const ansName = "foglr" + stamp;
+      const peerName = "foglp" + stamp;
+      const ansReg = new NodeClient(WSURL); await ansReg.opened;
+      ansReg.send({ type: "register", username: ansName, email: ansName + "@test.local", password: "rahasia123" });
+      const ansAuth = await ansReg.waitFor((m) => m.type === "auth-ok", "glare-ans: register");
+      ansReg.close();
+      const peer = new NodeClient(WSURL); await peer.opened;
+      peer.send({ type: "register", username: peerName, email: peerName + "@test.local", password: "rahasia123" });
+      await peer.waitFor((m) => m.type === "auth-ok", "glare-ans: peer register");
+      const offerPayload = { sdp: { type: "offer", sdp: "v=0 o=- 333 0 IN IP4 127.0.0.1" }, mode: "voice" };
+      const ap = mkCallPage(callScript, {
+        ws: WSURL, token: ansAuth.token, peer: peerName, mode: "voice", role: "answerer",
+      }, JSON.stringify(offerPayload), HOST);
+      await peer.waitFor((m) => m.type === "call-answer" && m.from === ansName, "glare-ans: answer awal");
+      const pcA = ap.rec.pcs[0];
+      const ldTypes = [];
+      const origSLD = pcA.setLocalDescription.bind(pcA);
+      pcA.setLocalDescription = (d) => { ldTypes.push(d && d.type); return origSLD(d); };
+      pcA.signalingState = "have-local-offer";
+      const ansBefore = peer.inbox.filter((m) => m.type === "call-answer").length;
+      peer.send({ type: "call-offer", to: ansName, payload: { sdp: { type: "offer", sdp: "v=0 o=- 444 0 IN IP4 127.0.0.1" }, mode: "voice", restart: true } });
+      await waitFor(
+        () => peer.inbox.filter((m) => m.type === "call-answer").length > ansBefore,
+        "glare-ans: answer sesudah rollback");
+      ok(ldTypes[0] === "rollback", "FO-GLARE: penerima SOPAN — setLocalDescription pertama pas glare = rollback", ldTypes.join(","));
+      ok(ldTypes.includes("answer"), "FO-GLARE: sesudah rollback penerima tetap MENJAWAB offer peer (offer tidak hilang)");
+      ok(ap.rec.logs.some((l) => l.includes("glare")), "FO-GLARE: Log penerima mencatat glare");
+      peer.close();
+    }
+    {
+      // penelpon tidak sopan: offer peer diabaikan total
+      await failoverCallerCase("FOGL", {}, async (cp, T, pc1, callee, callerName) => {
+        pc1.signalingState = "have-local-offer";
+        callee.send({ type: "call-offer", to: callerName, payload: { sdp: { type: "offer", sdp: "v=0 o=- 555 0 IN IP4 127.0.0.1" }, mode: "voice", restart: true } });
+        await sleep(800);
+        ok(!callee.inbox.some((m) => m.type === "call-answer" && m.from === callerName),
+          "FO-GLARE: penelpon TIDAK menjawab offer peer pas glare (offer sendiri menang)");
+        ok(cp.rec.logs.some((l) => l.includes("DIABAIKAN") && l.includes("glare")),
+          "FO-GLARE: Log penelpon mencatat offer peer diabaikan (glare)");
+      });
+    }
+    // --- (c) WEB: penelpon failover ±4 dtk + penerima konvergen ---
+    {
+      const A = "fowA" + stamp, B = "fowB" + stamp;
+      const pa = mkWebPage(HOST, pageScript);
+      const pb = mkWebPage(HOST, pageScript);
+      await webRegister(pa, A);
+      await webRegister(pb, B);
+      pa.doc.getElementById("fDial").value = B;
+      pa.doc.getElementById("bDialVoice").onclick();
+      const incBox = await waitFor(() => {
+        const box = pb.doc.getElementById("incoming");
+        return box.children.length >= 3 ? box : null;
+      }, "fow: B incoming tampil");
+      const btnOk = incBox.children.find((c) => c.textContent === "Terima");
+      btnOk.onclick();
+      await waitFor(() => pa.ctx.pc && pa.ctx.pc.remoteDescription, "fow: A menerima answer");
+      ok(pa.rec.pcs.length === 1 && pb.rec.pcs.length === 1, "FO-WEB: premis — satu PC per sisi, mode langsung");
+      const pcA1 = pa.ctx.pc;
+      pcA1.connectionState = "connecting";
+      pcA1.onconnectionstatechange();
+      // v0.3.16: timer failover 4 dtk DICABUT juga di web — lewati
+      // 4,6 dtk dalam keadaan connecting, PC pertama WAJIB utuh.
+      await sleep(4600);
+      ok(pa.rec.pcs.length === 1, "FO-WEB: di ±4 dtk TIDAK ada PC ke-2 (timer failover v0.3.14 dicabut)");
+      // PC terbukti mati → failover menembak dari cabang "failed"
+      pcA1.connectionState = "failed";
+      pcA1.onconnectionstatechange();
+      const t0 = Date.now();
+      await waitFor(() => pa.rec.pcs.length === 2, "fow: A membangun PC ke-2", 8000);
+      const elapsed = Date.now() - t0;
+      ok(elapsed < 8000, "FO-WEB: failover penelpon menembak dari state failed (bukan timer buta)", "elapsed=" + elapsed + "ms");
+      const pcA2 = pa.rec.pcs[1];
+      ok(pcA2.cfg.iceTransportPolicy === "relay", "FO-WEB: PC ke-2 penelpon iceTransportPolicy=relay");
+      const kW = iceKinds(pcA2);
+      ok(!kW.turnUdp && kW.turnTcp && kW.turns443 && !kW.stun,
+        "FO-WEB: PC ke-2 penelpon cuma TURN tcp/tls", JSON.stringify(kW));
+      ok(pcA1.closedFlag === true, "FO-WEB: PC lama penelpon ditutup");
+      await waitFor(() => pb.rec.pcs.length === 2, "fow: B membangun PC ke-2", 8000);
+      const pcB2 = pb.rec.pcs[1];
+      ok(pcB2.cfg.iceTransportPolicy === "relay", "FO-WEB: PC ke-2 PENERIMA iceTransportPolicy=relay (konvergen dua sisi)");
+      try { pa.ctx.ws.close(); pb.ctx.ws.close(); } catch (e) {}
+    }
+  }
+
+  // ================= (12) v0.3.15: BALIK KAMERA =================
+  // Perangkat media PALSU dua kamera (facingMode tercatat di
+  // track): (a) jalur bahagia = replaceTrack, NOL renegosiasi,
+  // track lama distop, mirror ngikutin facing; (b) kamera baru
+  // SIBUK (NotReadableError) -> stop lama dulu -> ambil lagi ->
+  // tetap mendarat; (c) gagal total non-sibuk -> kamera lama
+  // UTUH, status "Ganti kamera gagal", panggilan TIDAK mati;
+  // (d) ketukan ganda selama pergantian = no-op; (e) flip pas
+  // kamera mati = facing diingat saja, perangkat tidak disentuh.
+  {
+    const calleeName = "flcallee" + stamp, callerName = "flcaller" + stamp;
+    const callee = new NodeClient(WSURL); await callee.opened;
+    callee.send({ type: "register", username: calleeName, email: calleeName + "@test.local", password: "rahasia123" });
+    await callee.waitFor((m) => m.type === "auth-ok", "flip: callee register");
+    const callerReg = new NodeClient(WSURL); await callerReg.opened;
+    callerReg.send({ type: "register", username: callerName, email: callerName + "@test.local", password: "rahasia123" });
+    const callerAuth = await callerReg.waitFor((m) => m.type === "auth-ok", "flip: caller register");
+    callerReg.close();
+    const cp = mkCallPage(callScript, {
+      ws: WSURL, token: callerAuth.token, peer: calleeName, mode: "video", role: "caller",
+    }, "", HOST);
+    await callee.waitFor((m) => m.type === "call-offer" && m.from === callerName, "flip: offer awal terkirim");
+    const pc = cp.rec.pcs[0];
+    const vLocal = cp.doc.getElementById("vLocal");
+    const btnFlip = cp.doc.getElementById("btnFlip");
+    const offersBefore = cp.rec.offers;
+    const sentOffersBefore = callee.inbox.filter((m) => m.type === "call-offer").length;
+    const track0 = cp.ctx.localStream.getVideoTracks()[0];
+    ok(track0.facingMode === "user", "FLIP: track awal kamera depan (facing=user)");
+    ok(vLocal.style.transform === "scaleX(-1)", "FLIP: pratinjau depan mirrored (scaleX(-1))");
+
+    // (a) jalur bahagia
+    btnFlip.onclick();
+    await waitFor(() => cp.ctx.localStream.getVideoTracks()[0].facingMode === "environment", "flip happy: track belakang terpasang");
+    const trackBack = cp.ctx.localStream.getVideoTracks()[0];
+    ok(cp.rec.replaceCalls.length === 1 && cp.rec.replaceCalls[0].to === trackBack && cp.rec.replaceCalls[0].from === track0,
+      "FLIP happy: replaceTrack tepat sekali, dari track lama ke track baru");
+    ok(cp.rec.offers === offersBefore && callee.inbox.filter((m) => m.type === "call-offer").length === sentOffersBefore,
+      "FLIP happy: NOL renegosiasi (tidak ada offer baru)");
+    ok(track0.stopped === true, "FLIP happy: track lama distop SESUDAH replaceTrack");
+    ok(cp.ctx.facing === "environment" && vLocal.style.transform === "scaleX(1)",
+      "FLIP happy: facing=environment + mirror lepas buat kamera belakang");
+    ok(btnFlip.disabled === false, "FLIP happy: tombol aktif lagi");
+
+    // (b) kamera baru sibuk -> jalur cadangan stop-dulu
+    let busyN = 0;
+    cp.rec.gumHook = (c) => {
+      if (c.video && !c.audio) {
+        busyN++;
+        if (busyN === 1) { const e = new Error("device busy"); e.name = "NotReadableError"; return Promise.reject(e); }
+      }
+      return null;
+    };
+    btnFlip.onclick();
+    await waitFor(() => cp.ctx.localStream.getVideoTracks()[0].facingMode === "user", "flip busy: tetap mendarat di kamera depan");
+    ok(busyN === 2, "FLIP busy: getUserMedia 2x (sibuk -> stop lama -> ambil lagi)", "n=" + busyN);
+    ok(trackBack.stopped === true, "FLIP busy: track lama distop di jalur cadangan");
+    ok(cp.rec.replaceCalls.length === 2, "FLIP busy: replaceTrack ke-2 ke kamera depan");
+    ok(cp.rec.logs.some((l) => l.includes("SIBUK")), "FLIP busy: Log mencatat jalur sibuk");
+    ok(cp.ctx.facing === "user" && vLocal.style.transform === "scaleX(-1)",
+      "FLIP busy: facing=user + mirror balik buat kamera depan");
+    cp.rec.gumHook = null;
+
+    // (c) gagal total (non-sibuk) -> kamera lama utuh
+    cp.rec.gumHook = (c) => {
+      if (c.video && !c.audio) { const e = new Error("denied"); e.name = "NotAllowedError"; return Promise.reject(e); }
+      return null;
+    };
+    const trackUser = cp.ctx.localStream.getVideoTracks()[0];
+    const replBefore = cp.rec.replaceCalls.length;
+    btnFlip.onclick();
+    await waitFor(() => cp.doc.getElementById("state").textContent === "Ganti kamera gagal", "flip gagal: status jujur tampil");
+    ok(cp.ctx.facing === "user" && cp.ctx.localStream.getVideoTracks()[0] === trackUser && trackUser.stopped === false,
+      "FLIP gagal: kamera lama UTUH (facing + track tidak berubah, tidak distop)");
+    ok(cp.rec.replaceCalls.length === replBefore, "FLIP gagal: replaceTrack tidak ditembak");
+    ok(cp.rec.logs.some((l) => l.includes("FLIP GAGAL") && l.includes("NotAllowedError")),
+      "FLIP gagal: Log mencatat nama error-nya");
+    ok(cp.rec.done === 0 && pc.closedFlag === false, "FLIP gagal: panggilan TIDAK mati");
+    cp.rec.gumHook = null;
+
+    // (d) ketukan ganda selama pergantian berlangsung
+    let releaseFlip = null;
+    cp.rec.gumHook = (c, mk) => {
+      if (c.video && !c.audio) return new Promise((res) => { releaseFlip = () => res(mk(c)); });
+      return null;
+    };
+    const gumBefore = cp.rec.gumCalls.length;
+    btnFlip.onclick(); btnFlip.onclick();
+    await sleep(150);
+    ok(cp.rec.gumCalls.length === gumBefore + 1, "FLIP dobel: ketukan ke-2 diabaikan (satu pengambilan saja)",
+      "gumCalls=" + (cp.rec.gumCalls.length - gumBefore));
+    ok(btnFlip.disabled === true, "FLIP dobel: tombol nonaktif selama pergantian");
+    releaseFlip();
+    await waitFor(() => cp.ctx.localStream.getVideoTracks()[0].facingMode === "environment", "flip dobel: pergantian tunggal selesai");
+    ok(cp.rec.replaceCalls.length === replBefore + 1, "FLIP dobel: tepat satu replaceTrack");
+    ok(btnFlip.disabled === false, "FLIP dobel: tombol aktif lagi sesudah selesai");
+    cp.rec.gumHook = null;
+
+    // (e) flip pas kamera mati -> facing diingat saja
+    cp.doc.getElementById("btnCam").onclick(); // camOff = true
+    const gumBefore2 = cp.rec.gumCalls.length;
+    btnFlip.onclick();
+    await sleep(120);
+    ok(cp.rec.gumCalls.length === gumBefore2, "FLIP camOff: perangkat TIDAK disentuh (nol getUserMedia)");
+    ok(cp.ctx.facing === "user", "FLIP camOff: facing diingat buat nyala berikutnya (user)");
+    ok(vLocal.style.transform === "scaleX(-1)", "FLIP camOff: mirror ngikutin facing ingatan");
+    ok(cp.rec.logs.some((l) => l.includes("diingat")), "FLIP camOff: Log mencatat facing diingat");
+    cp.doc.getElementById("btnCam").onclick(); // kamera nyala lagi
+    callee.close();
+  }
+
+  // ================= (13) v0.3.19: CENTANG WEB (chat-ack/chat-read) ==
+  // Frame chat-ack/chat-read yang dulu diabaikan klien web sekarang
+  // diolah persis APK: pesan sendiri 🕐 (st 0) → ✓ antre (1) →
+  // ✓✓ sampai (2) → ✓✓ biru dibaca (4), ⚠️ gagal (3). Asersi membaca
+  // STATE entri (ctx.convs) DAN span centang yang benar-benar
+  // tergambar di bubble (dicari per msgId baris).
+  {
+    const TA = "ticka" + stamp, TB = "tickb" + stamp;
+    const store = mkLocalStorage();
+    const pa = mkMediaPage(store);
+    await webRegister(pa, TA);
+    const $a = (id) => pa.doc.getElementById(id);
+    const b = new NodeClient(WSURL); await b.opened;
+    b.send({ type: "register", username: TB, email: TB + "@test.local", password: "rahasia123" });
+    await b.waitFor((m) => m.type === "auth-ok", "centang: B register");
+    const tickSpanOf = (page, mid) => {
+      const row = page.doc.getElementById("chat").children.find((r) => r.msgId === mid);
+      if (!row) return null;
+      return allTags(row).find((t) => String(t.className || "").split(" ").includes("tick")) || null;
+    };
+    const entryOf = (page, user, mid) => {
+      const c = page.ctx.convs[user];
+      return c ? c.msgs.find((e) => e.id === mid) : null;
+    };
+    const sendFromPage = async (page, text) => {
+      page.doc.getElementById("fMsg").value = text;
+      page.doc.getElementById("bSend").onclick();
+      const c = page.ctx.convs[TB];
+      return c.msgs[c.msgs.length - 1];
+    };
+
+    // B kirim dulu biar percakapan ada di daftar A, lalu A MEMBUKA
+    // percakapan → halaman wajib mengirim chat-read (cermin openChat).
+    b.send({ type: "chat", to: TA, body: "pembuka " + stamp, id: "open-" + stamp });
+    await waitFor(() => {
+      const c = pa.ctx.convs[TB];
+      return c && c.msgs.some((e) => e.id === "open-" + stamp) ? true : null;
+    }, "centang: pesan pembuka B sampai di halaman A");
+    ok(openConvOf(pa, TB), "CENTANG-WEB: percakapan B dibuka dari daftar");
+    const rd = await b.waitFor((m) => m.type === "chat-read" && m.from === TA, "centang: B menerima chat-read dari halaman A");
+    ok(!!rd, "CENTANG-WEB: membuka percakapan mengirim chat-read ke peer (cermin APK)");
+
+    // --- delivered: B online → ack delivered → st 2 + ✓✓ tergambar ---
+    const e1 = await sendFromPage(pa, "tes satu " + stamp);
+    ok(typeof e1.st === "number", "CENTANG-WEB: pesan keluar lahir dengan status terlacak (🕐 st=0)", "st=" + e1.st);
+    await b.waitFor((m) => m.type === "chat" && m.from === TA && m.id === e1.id, "centang: B menerima pesan A");
+    await waitFor(() => entryOf(pa, TB, e1.id) && entryOf(pa, TB, e1.id).st === 2 ? true : null,
+      "centang: ack delivered menaikkan st entri by id");
+    ok(entryOf(pa, TB, e1.id).st === 2, "CENTANG-WEB: ack 'delivered' → st=2 di entri yang id-nya cocok");
+    const ts1 = tickSpanOf(pa, e1.id);
+    ok(!!ts1 && ts1.textContent === "✓✓" && !String(ts1.className).includes("rd"),
+      "CENTANG-WEB: bubble tergambar ✓✓ (belum biru) sesudah ack delivered", ts1 && ts1.className);
+
+    // --- pesan kedua: pencocokan id independen ---
+    const e2 = await sendFromPage(pa, "tes dua " + stamp);
+    await waitFor(() => entryOf(pa, TB, e2.id) && entryOf(pa, TB, e2.id).st === 2 ? true : null,
+      "centang: ack pesan kedua");
+    ok(entryOf(pa, TB, e2.id).st === 2 && entryOf(pa, TB, e1.id).st === 2,
+      "CENTANG-WEB: ack kedua cocok ke pesannya sendiri, pesan pertama tidak berubah");
+
+    // --- read: B membuka → chat-read → semua st 1/2 jadi 4 + biru ---
+    b.send({ type: "chat-read", to: TA });
+    await waitFor(() => entryOf(pa, TB, e1.id) && entryOf(pa, TB, e1.id).st === 4 ? true : null,
+      "centang: chat-read membirukan");
+    ok(entryOf(pa, TB, e1.id).st === 4 && entryOf(pa, TB, e2.id).st === 4,
+      "CENTANG-WEB: chat-read → semua pesan terkirim jadi st=4");
+    const ts2 = tickSpanOf(pa, e1.id);
+    ok(!!ts2 && ts2.textContent === "✓✓" && String(ts2.className).includes("rd"),
+      "CENTANG-WEB: bubble yang sudah tergambar berubah jadi ✓✓ BIRU secara live", ts2 && ts2.className);
+
+    // --- centang juga hidup di metarow bubble media (entri sendiri) ---
+    pa.ctx.convs[TB].msgs.push({ f: TA, b: "", me: true, ts: Date.now(), id: "medtick-" + stamp, st: 2, media: { id: "mx" + stamp, kind: "file", mime: "text/plain", size: 3, name: "a.txt", url: "http://127.0.0.1/x" } });
+    pa.ctx.renderChat();
+    const tsM = tickSpanOf(pa, "medtick-" + stamp);
+    ok(!!tsM && tsM.textContent === "✓✓", "CENTANG-WEB: bubble media sendiri menampilkan ✓✓ di metarow");
+
+    // --- queued: B offline → ack queued → st 1 + ✓ tunggal ---
+    b.close();
+    await sleep(600);
+    const e3 = await sendFromPage(pa, "tes antre " + stamp);
+    await waitFor(() => entryOf(pa, TB, e3.id) && entryOf(pa, TB, e3.id).st === 1 ? true : null,
+      "centang: ack queued");
+    ok(entryOf(pa, TB, e3.id).st === 1, "CENTANG-WEB: peer offline → ack 'queued' → st=1");
+    const ts3 = tickSpanOf(pa, e3.id);
+    ok(!!ts3 && ts3.textContent === "✓", "CENTANG-WEB: bubble antre tergambar ✓ tunggal");
+
+    // --- error: tujuan tidak terdaftar → st 3 + ⚠️ ---
+    const GH = "ghost" + stamp;
+    pa.ctx.openConv(GH);
+    $a("fMsg").value = "tes gagal " + stamp;
+    $a("bSend").onclick();
+    const cg = pa.ctx.convs[GH];
+    const e4 = cg.msgs[cg.msgs.length - 1];
+    await waitFor(() => entryOf(pa, GH, e4.id) && entryOf(pa, GH, e4.id).st === 3 ? true : null,
+      "centang: ack error");
+    ok(entryOf(pa, GH, e4.id).st === 3, "CENTANG-WEB: tujuan tak terdaftar → ack 'error' → st=3");
+    const ts4 = tickSpanOf(pa, e4.id);
+    ok(!!ts4 && ts4.textContent === "⚠️" && String(ts4.className).includes("er"),
+      "CENTANG-WEB: bubble gagal tergambar ⚠️ merah");
+
+    // --- persistensi + riwayat: st ikut tersimpan; entri warisan
+    // tanpa st TIDAK digambar centangnya (jujur, tidak mengarang) ---
+    const saved = JSON.parse(store.getItem("d2cat-convs-" + TA) || "{}");
+    ok(saved[TB] && saved[TB].msgs.find((e) => e.id === e1.id).st === 4,
+      "CENTANG-WEB: st persisten di localStorage (ikut saveConvs)");
+    saved[TB].msgs.push({ f: TA, b: "warisan lama " + stamp, me: true, ts: Date.now() - 3600000, id: "legacy-" + stamp });
+    store.setItem("d2cat-convs-" + TA, JSON.stringify(saved));
+    const pa2 = mkMediaPage(store);
+    await waitFor(() => pa2.ctx.me === TA, "centang: halaman kedua auto-login token");
+    pa2.ctx.openConv(TB);
+    const tsOld = tickSpanOf(pa2, e1.id);
+    ok(!!tsOld && String(tsOld.className).includes("rd"),
+      "CENTANG-WEB: riwayat termuat ulang tetap menggambar ✓✓ biru dari st tersimpan");
+    const rowLegacy = pa2.doc.getElementById("chat").children.find((r) => r.msgId === "legacy-" + stamp);
+    ok(!!rowLegacy && !allTags(rowLegacy).some((t) => String(t.className || "").split(" ").includes("tick")),
+      "CENTANG-WEB: entri riwayat lama tanpa st → jam saja, TANPA centang karangan");
+
+    // --- banner APK: di lingkungan tanpa UA mobile (harness) wajib
+    // tetap tersembunyi dan tidak meledak ---
+    ok($a("apkBanner").style.display !== "flex",
+      "CENTANG-WEB: banner APK tidak tampil tanpa UA mobile (init aman)");
   }
 
   await mf.dispose();

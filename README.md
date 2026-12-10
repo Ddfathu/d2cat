@@ -6,7 +6,7 @@ A WhatsApp-like chat + voice/video call app that runs entirely on Cloudflare
 
 - Live: https://d2cat.pages.dev (web client + API + WebSocket `wss://d2cat.pages.dev/ws`)
 - Android: package `com.dfathu.d2cat`, pure Kotlin, no androidx, no native deps
-- This snapshot: **v0.3.13** (versionCode 16), confirmed good on-device 2026-12-09
+- This snapshot: **v0.3.19** (versionCode 22), 2026-12-10
 
 ## Features
 
@@ -22,6 +22,10 @@ A WhatsApp-like chat + voice/video call app that runs entirely on Cloudflare
   for callees who were offline
 - Message notifications + a synthesized cat-meow sound, "tuuut tuut"
   ringback, meow-meow incoming ringtone
+- WhatsApp-style staged signup (welcome → full name → username → email →
+  password), display names, and a phonebook that only saves registered users
+- Dark/light theme, camera flip, APK install permission (APKs sent in chat
+  can be installed), web client matching the APK with an APK download banner
 - **Paksa Relay (TCP)** switch: strict relay-only mode whose TURN list is
   filtered to TCP/TLS legs only — for networks where UDP is dead
 
@@ -65,6 +69,7 @@ nginx SNI setup on the VPS.
 | Path | What |
 |---|---|
 | `server/worker.js` | the whole server + web client (single file) |
+| `server/publish-apk.sh` | publishes the APK to KV for the web download banner (sanitized copy — set `CF_ACCOUNT_ID`/`CF_AUTH_EMAIL`/`CF_KEY_FILE`) |
 | `server/wrangler.toml` | Worker config (DO bindings, KV) |
 | `pages/_worker.js` | byte-identical deploy copy for Pages |
 | `pages/wrangler.toml` | Pages config (DO `script_name`, KV) |
@@ -81,6 +86,7 @@ zipalign → apksigner pipeline (expects an Android toolchain under
 
 ```bash
 python3 app/tools/make_meow.py        # writes app/assets/meow.wav
+cp app/assets/meow.wav app/res/raw/meow.wav   # notification-channel sound
 ```
 
 Signing uses your own keystore — set `KEYSTORE` in `build-local.sh` and
@@ -113,5 +119,7 @@ outputs (APKs, jars, `node_modules`, `.wrangler` state).
 - `test/proto-test.cjs` — protocol suite (local Miniflare + live modes)
 - `test/page-harness.cjs` — DOM harness for the web client / call page
 - `test/apk-shape-test.cjs` — replays the APK's exact frame shapes live
+- `test/install-static-test.cjs` / `test/notif-static-test.cjs` — static
+  checks for the install permission and notification channel
 - `test/rtc-*.cjs` — real-Chromium call repros (connectivity + media bytes)
 - `test/wsclient-harness/` — JVM harnesses for the Kotlin WebSocket client

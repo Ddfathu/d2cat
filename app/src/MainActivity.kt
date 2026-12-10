@@ -6,15 +6,19 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Person
 import android.app.Service
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.SharedPreferences
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
@@ -30,14 +34,17 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -55,9 +62,11 @@ import android.widget.Toast
 import android.widget.VideoView
 import org.json.JSONArray
 import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -365,6 +374,11 @@ class MainActivity : Activity() {
 
     private lateinit var root: FrameLayout
     private lateinit var connectScr: LinearLayout
+    private lateinit var bootScr: LinearLayout
+    // v0.3.19: layar sambutan + daftar bertahap ala WA + buku telepon
+    private lateinit var welcomeScr: LinearLayout
+    private lateinit var regScr: LinearLayout
+    private lateinit var contactsScr: LinearLayout
     private lateinit var homeScr: LinearLayout
     private lateinit var chatsPanel: LinearLayout
     private lateinit var onlinePanel: LinearLayout
@@ -378,12 +392,27 @@ class MainActivity : Activity() {
     private lateinit var fServer: EditText
     private lateinit var fLoginId: EditText
     private lateinit var fLoginPw: EditText
-    private lateinit var fRegUser: EditText
-    private lateinit var fRegEmail: EditText
-    private lateinit var fRegPw: EditText
     private lateinit var loginForm: LinearLayout
-    private lateinit var regForm: LinearLayout
     private lateinit var connStatus: TextView
+
+    // v0.3.19: field layar daftar bertahap (satu kolom dipakai
+    // bergantian per langkah; nilainya disimpan di regNameV dst.)
+    private lateinit var fRegStep: EditText
+    private lateinit var regStepTitle: TextView
+    private lateinit var regStepHint: TextView
+    private lateinit var regStepLbl: TextView
+    private lateinit var regUserStatus: TextView
+    private lateinit var regStatus: TextView
+    private lateinit var bRegNext: Button
+    private var regStep = 1
+    private var regNameV = ""
+    private var regUserV = ""
+    private var regEmailV = ""
+    private var regPwV = ""
+    private var regCheckSeq = 0
+    // true selama percobaan auth yang berjalan adalah PENDAFTARAN
+    // (auth-error harus balik ke layar daftar, bukan form login).
+    private var fromRegistration = false
 
     private lateinit var homeTitle: TextView
     private lateinit var tabChatsLbl: TextView
@@ -400,7 +429,29 @@ class MainActivity : Activity() {
     private val convAdapter by lazy { ConvAdapter() }
     private val msgAdapter by lazy { MsgAdapter() }
 
+    // ---------- v0.3.19: nama tampilan + buku telepon ----------
+    // Nama profil orang lain (dari payload "names" server), kunci
+    // lowercase username → nama. Dipersistensikan (prefs
+    // "peernames") biar daftar chat langsung bernama pas app dibuka,
+    // sebelum frame users pertama sampai.
+    private val peerNames = mutableMapOf<String, String>()
+    // Nama tampilan SAYA (null = belum punya → tampil @username).
+    private var myDisplayName: String? = null
+    // Kontak tersimpan: username kanonis + nama simpanan (bisa
+    // diedit; bawaan = nama profil orangnya pas disimpan).
+    data class Contact(val username: String, var savedName: String)
+    private val contacts = mutableListOf<Contact>()
+    private lateinit var contactsList: ListView
+    private val contactsAdapter by lazy { ContactAdapter() }
+    // Username yang lagi dicek buat DITAMBAH ke buku telepon
+    // (hasilnya datang sebagai user-exists-result, seperti
+    // pendingNewChat — dua flag ini tidak pernah jalan bareng).
+    private var pendingContactCheck: String? = null
+
     private lateinit var chatTitle: TextView
+    // v0.3.19: subjudul header chat — "@username" (+ "• online")
+    // di bawah nama tampilan.
+    private lateinit var chatSub: TextView
     private lateinit var chatAvatar: TextView
     private lateinit var chatList: ListView
     private lateinit var fMsg: EditText
@@ -556,16 +607,28 @@ class MainActivity : Activity() {
         return t
     }
 
-    // ---------- palet WhatsApp (tema gelap) ----------
-    private val WA_HEAD = Color.rgb(31, 44, 52)       // #1f2c34 header
-    private val WA_BG = Color.rgb(17, 27, 33)         // #111b21 latar utama
-    private val WA_CHAT_BG = Color.rgb(11, 20, 26)    // #0b141a latar chat
-    private val WA_BUBBLE_ME = Color.rgb(0, 92, 75)   // #005c4b bubble saya
-    private val WA_BUBBLE_PEER = Color.rgb(31, 44, 52) // #1f2c34 bubble peer
-    private val WA_ACCENT = Color.rgb(0, 168, 132)    // #00a884 hijau WA
-    private val WA_TEXT = Color.rgb(233, 237, 239)    // #e9edef teks
-    private val WA_MUTED = Color.rgb(134, 150, 160)   // #8696a0 teks redup
-    private val WA_INPUT = Color.rgb(42, 57, 66)      // #2a3942 pill input
+    // ---------- palet WhatsApp (v0.3.14: DUA tema) ----------
+    // darkTheme=true → palet gelap WA (tampilan bawaan sejak
+    // v0.1, default); false → palet terang WA. Pilihan disimpan
+    // di prefs "themeDark". Semua warna UI membaca getter ini —
+    // ganti tema cukup recreate() activity (toggleTheme), tidak
+    // ada pewarnaan ulang satu-satu.
+    private var darkTheme: Boolean = true
+    private val WA_HEAD: Int get() = if (darkTheme) Color.rgb(31, 44, 52) else Color.rgb(240, 242, 245)       // header
+    private val WA_BG: Int get() = if (darkTheme) Color.rgb(17, 27, 33) else Color.rgb(255, 255, 255)         // latar utama
+    private val WA_CHAT_BG: Int get() = if (darkTheme) Color.rgb(11, 20, 26) else Color.rgb(239, 234, 226)    // latar chat
+    private val WA_BUBBLE_ME: Int get() = if (darkTheme) Color.rgb(0, 92, 75) else Color.rgb(217, 253, 211)   // bubble saya
+    private val WA_BUBBLE_PEER: Int get() = if (darkTheme) Color.rgb(31, 44, 52) else Color.rgb(255, 255, 255) // bubble peer
+    private val WA_ACCENT: Int get() = Color.rgb(0, 168, 132)    // #00a884 hijau WA — sama di dua tema
+    private val WA_TEXT: Int get() = if (darkTheme) Color.rgb(233, 237, 239) else Color.rgb(17, 27, 33)       // teks
+    private val WA_MUTED: Int get() = if (darkTheme) Color.rgb(134, 150, 160) else Color.rgb(102, 119, 129)   // teks redup
+    private val WA_INPUT: Int get() = if (darkTheme) Color.rgb(42, 57, 66) else Color.rgb(240, 242, 245)      // pill input
+    // Warna pembantu yang dulu literal berserakan di pemanggil:
+    private val TH_INACTIVE: Int get() = if (darkTheme) Color.rgb(55, 66, 72) else Color.rgb(134, 150, 160)   // tombol/track nonaktif
+    private val TH_TICK: Int get() = if (darkTheme) Color.rgb(170, 182, 188) else Color.rgb(102, 119, 129)    // centang + jam di bubble
+    private val TH_ERR: Int get() = if (darkTheme) Color.rgb(255, 123, 114) else Color.rgb(211, 47, 47)       // merah muda gagal (bubble sistem)
+    private val TH_ERR_TICK: Int get() = if (darkTheme) Color.rgb(255, 138, 128) else Color.rgb(211, 47, 47)  // merah gagal (centang)
+    private val TH_TILE: Int get() = if (darkTheme) Color.rgb(38, 50, 56) else Color.rgb(233, 237, 239)       // latar tile foto sebelum termuat
 
     private fun styleEdit(e: EditText) {
         val d = GradientDrawable(); d.cornerRadius = dp(10).toFloat(); d.setColor(WA_HEAD)
@@ -677,6 +740,92 @@ class MainActivity : Activity() {
             .filter { it.value.msgs.isNotEmpty() }
             .sortedByDescending { it.value.lastTs() }
             .map { it.key }
+    }
+
+    // ---------- v0.3.19: nama tampilan (persistensi + resolusi) ----------
+    private fun loadPeerNames() {
+        peerNames.clear()
+        try {
+            val raw = prefs.getString("peernames", null) ?: return
+            val o = JSONObject(raw)
+            val keys = o.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = o.optString(k, "")
+                if (v.isNotEmpty()) peerNames[k] = v
+            }
+        } catch (e: Exception) { /* data rusak → mulai bersih */ }
+    }
+
+    private fun savePeerNames() {
+        try {
+            val o = JSONObject()
+            for ((k, v) in peerNames) o.put(k, v)
+            prefs.edit().putString("peernames", o.toString()).apply()
+        } catch (e: Exception) { /* abaikan */ }
+    }
+
+    // Catat nama profil seseorang (dari payload server). null/kosong
+    // = orangnya tidak punya nama → entri dibuang (jatuh ke username).
+    private fun rememberProfileName(username: String, name: String?) {
+        if (username.isEmpty()) return
+        val k = username.lowercase()
+        val clean = name?.trim()?.takeIf { it.isNotEmpty() }
+        if (clean == null) {
+            if (peerNames.remove(k) != null) savePeerNames()
+        } else if (peerNames[k] != clean) {
+            peerNames[k] = clean
+            savePeerNames()
+        }
+    }
+
+    // Nama yang ditampilkan buat seseorang: nama simpanan di buku
+    // telepon menang, lalu nama profilnya, terakhir username apa
+    // adanya (perilaku lama buat akun tanpa nama).
+    private fun displayNameOf(peer: String): String {
+        val k = peer.lowercase()
+        contacts.firstOrNull { it.username.lowercase() == k }
+            ?.savedName?.takeIf { it.isNotEmpty() }?.let { return it }
+        peerNames[k]?.let { return it }
+        return peer
+    }
+
+    // ---------- v0.3.19: buku telepon (persistensi lokal) ----------
+    private fun loadContacts() {
+        contacts.clear()
+        try {
+            val raw = prefs.getString("contacts", null) ?: return
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val u = o.optString("u", "")
+                if (u.isNotEmpty()) contacts.add(Contact(u, o.optString("n", "")))
+            }
+        } catch (e: Exception) { /* data rusak → mulai bersih */ }
+        contacts.sortBy { displayNameOf(it.username).lowercase() }
+    }
+
+    private fun saveContacts() {
+        try {
+            val arr = JSONArray()
+            for (c in contacts) arr.put(JSONObject().put("u", c.username).put("n", c.savedName))
+            prefs.edit().putString("contacts", arr.toString()).apply()
+        } catch (e: Exception) { /* abaikan */ }
+        contacts.sortBy { displayNameOf(it.username).lowercase() }
+        if (::contactsList.isInitialized) contactsAdapter.notifyDataSetChanged()
+    }
+
+    private fun contactOf(username: String): Contact? =
+        contacts.firstOrNull { it.username.equals(username, ignoreCase = true) }
+
+    // Simpan/perbarui kontak. Nama simpanan kosong → pakai nama
+    // profil orangnya (kalau sudah ketahuan), else username.
+    private fun saveContact(username: String, savedName: String) {
+        val nm = savedName.trim().ifEmpty { peerNames[username.lowercase()] ?: username }
+        val ex = contactOf(username)
+        if (ex != null) ex.savedName = nm else contacts.add(Contact(username, nm))
+        saveContacts()
+        convAdapter.notifyDataSetChanged()
     }
 
     private fun convOf(peer: String): Conv = conversations.getOrPut(peer) { Conv() }
@@ -794,7 +943,10 @@ class MainActivity : Activity() {
             line1.textSize = 16f
             line1.setTextColor(WA_TEXT)
             line1.setTypeface(null, android.graphics.Typeface.BOLD)
-            line1.text = "@" + peer
+            // v0.3.19: nama tampilan (kontak > profil > username);
+            // "@username" pindah ke awal baris cuplikan.
+            val dn = displayNameOf(peer)
+            line1.text = dn
             val line2 = TextView(this@MainActivity)
             line2.textSize = 13f
             line2.setTextColor(WA_MUTED)
@@ -805,7 +957,8 @@ class MainActivity : Activity() {
             // ini ikut naik karena adapter di-notify di handler ack,
             // dan pas daftar dirender ulang (termasuk habis restart,
             // dari status yang terpersistensi) hasilnya sama.
-            line2.text = if (last == null) "" else snippetOf(last)
+            line2.text = if (last == null) "" else
+                (if (dn != peer) "@" + peer + " • " else "") + snippetOf(last)
             line2.maxLines = 1
             mid.addView(line1); mid.addView(line2)
             row.addView(mid, LinearLayout.LayoutParams(0, -2, 1f))
@@ -864,12 +1017,69 @@ class MainActivity : Activity() {
             row.gravity = Gravity.CENTER_VERTICAL
             row.setPadding(dp(12), dp(10), dp(12), dp(10))
             row.addView(mkAvatar(name, 44, 18f))
+            // v0.3.19: nama tampilan besar + "@username" kecil di
+            // bawahnya (kalau orangnya punya nama); tanpa nama →
+            // persis tampilan lama.
+            val mid = LinearLayout(this@MainActivity)
+            mid.orientation = LinearLayout.VERTICAL
+            mid.setPadding(dp(12), 0, 0, 0)
+            val dn = displayNameOf(name)
             val nameT = TextView(this@MainActivity)
             nameT.textSize = 16f
             nameT.setTextColor(WA_TEXT)
-            nameT.text = "@" + name
-            nameT.setPadding(dp(12), 0, 0, 0)
-            row.addView(nameT)
+            nameT.text = dn
+            mid.addView(nameT)
+            if (dn != name) {
+                val subT = TextView(this@MainActivity)
+                subT.textSize = 12.5f
+                subT.setTextColor(WA_MUTED)
+                subT.text = "@" + name
+                mid.addView(subT)
+            }
+            row.addView(mid)
+            return row
+        }
+    }
+
+    // ---------- v0.3.19: adapter buku telepon ----------
+    inner class ContactAdapter : BaseAdapter() {
+        override fun getCount(): Int = contacts.size
+        override fun getItem(position: Int): Any = contacts[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val c = contacts[position]
+            val row = LinearLayout(this@MainActivity)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(dp(12), dp(10), dp(12), dp(10))
+            row.addView(mkAvatar(c.username, 48, 20f))
+            val mid = LinearLayout(this@MainActivity)
+            mid.orientation = LinearLayout.VERTICAL
+            mid.setPadding(dp(12), 0, dp(8), 0)
+            val line1 = TextView(this@MainActivity)
+            line1.textSize = 16f
+            line1.setTextColor(WA_TEXT)
+            line1.setTypeface(null, android.graphics.Typeface.BOLD)
+            line1.text = c.savedName.ifEmpty { displayNameOf(c.username) }
+            val line2 = TextView(this@MainActivity)
+            line2.textSize = 13f
+            line2.setTextColor(WA_MUTED)
+            val online = onlineUsers.any { it.equals(c.username, ignoreCase = true) }
+            line2.text = "@" + c.username + if (online) " • online" else ""
+            mid.addView(line1); mid.addView(line2)
+            row.addView(mid, LinearLayout.LayoutParams(0, -2, 1f))
+            fun chip(emoji: String, mode: String): TextView {
+                val t = TextView(this@MainActivity)
+                t.text = emoji; t.textSize = 15f; t.gravity = Gravity.CENTER
+                t.setPadding(dp(9), dp(4), dp(9), dp(4))
+                val bg = GradientDrawable(); bg.cornerRadius = dp(14).toFloat(); bg.setColor(WA_ACCENT)
+                t.background = bg
+                t.setOnClickListener { initiateCall(c.username, mode) }
+                return t
+            }
+            row.addView(chip("📞", "voice"))
+            val vLp = LinearLayout.LayoutParams(-2, -2); vLp.marginStart = dp(8)
+            row.addView(chip("🎥", "video"), vLp)
             return row
         }
     }
@@ -894,7 +1104,7 @@ class MainActivity : Activity() {
                 val stv = TextView(this@MainActivity)
                 stv.text = "📞 " + callLogLabel(m) + " • " + fmtTime(m.ts)
                 stv.textSize = 12.5f
-                stv.setTextColor(Color.rgb(255, 123, 114))
+                stv.setTextColor(TH_ERR)
                 stv.setPadding(dp(10), dp(5), dp(10), dp(5))
                 val sbg = GradientDrawable()
                 sbg.cornerRadius = dp(10).toFloat()
@@ -956,9 +1166,9 @@ class MainActivity : Activity() {
             val span = android.text.SpannableString(body + tickStr + editedStr + timeStr)
             if (tickStr.isNotEmpty()) {
                 val tickColor = when (m?.status) {
-                    4 -> Color.rgb(83, 189, 235)   // biru WA "sudah dibaca"
-                    3 -> Color.rgb(255, 138, 128)  // merah gagal
-                    else -> Color.rgb(170, 182, 188)
+                    4 -> Color.rgb(83, 189, 235)   // biru WA "sudah dibaca" — sama di dua tema
+                    3 -> TH_ERR_TICK               // merah gagal
+                    else -> TH_TICK
                 }
                 span.setSpan(android.text.style.ForegroundColorSpan(tickColor),
                     body.length, body.length + tickStr.length, 0)
@@ -967,7 +1177,7 @@ class MainActivity : Activity() {
             }
             val timeStart = body.length + tickStr.length
             span.setSpan(android.text.style.RelativeSizeSpan(0.7f), timeStart, span.length, 0)
-            span.setSpan(android.text.style.ForegroundColorSpan(Color.rgb(170, 182, 188)), timeStart, span.length, 0)
+            span.setSpan(android.text.style.ForegroundColorSpan(TH_TICK), timeStart, span.length, 0)
             bubble.text = span
             if (m?.mine == true) {
                 bg.setColor(WA_BUBBLE_ME)
@@ -1146,7 +1356,7 @@ class MainActivity : Activity() {
                 val iv = ImageView(this)
                 iv.layoutParams = LinearLayout.LayoutParams(dp(210), dp(210))
                 iv.scaleType = ImageView.ScaleType.CENTER_CROP
-                iv.setBackgroundColor(Color.rgb(38, 50, 56))
+                iv.setBackgroundColor(TH_TILE)
                 col.addView(iv)
                 if (m.mediaId.isNotEmpty()) loadThumb(iv, m)
                 else if (m.localUri.isNotEmpty()) {
@@ -1215,6 +1425,13 @@ class MainActivity : Activity() {
                 if (f == null) { toast("Unduh gagal"); return@ensureMediaFile }
                 val uri = saveToDownloads(f, m)
                 toast("Tersimpan di folder Download: " + m.mediaName.ifEmpty { "file" })
+                if (isApkFile(m)) {
+                    // v0.3.17: APK hasil terima file 📎 → jalur
+                    // PASANG (izin sumber tidak dikenal + prompt
+                    // pemasang sistem), bukan penampil umum.
+                    maybeInstallApk(f)
+                    return@ensureMediaFile
+                }
                 if (uri != null) {
                     try {
                         val it = Intent(Intent.ACTION_VIEW)
@@ -1248,6 +1465,66 @@ class MainActivity : Activity() {
         }
     }
 
+    // ===== v0.3.17: pasang APK dari dalam d2cat =====
+    // User memakai d2cat buat KIRIM APK (alur file 📎) — APK yang
+    // DITERIMA sekarang bisa dipasang tanpa keluar ke file manager.
+    // Deteksi APK: dari nama berkas (.apk) atau mime paket Android.
+    private fun isApkFile(m: Msg): Boolean =
+        m.mediaName.lowercase().endsWith(".apk") ||
+            m.mediaMime == "application/vnd.android.package-archive"
+
+    // APK yang menunggu izin "pasang aplikasi tidak dikenal": user
+    // dikirim ke Pengaturan dulu; pas balik (onResume) dan izinnya
+    // sudah aktif, prompt pasang dibuka otomatis.
+    private var pendingInstallFile: File? = null
+    private var pendingInstallAwait: Boolean = false
+
+    private fun maybeInstallApk(f: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallFile = f
+            pendingInstallAwait = true
+            toast("Izinkan d2cat memasang APK ya — aktifkan izinnya di Pengaturan, lalu kembali ke sini")
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + packageName)
+                    )
+                )
+            } catch (e: Exception) {
+                pendingInstallFile = null
+                pendingInstallAwait = false
+                D2Log.add("CHAT", "buka Pengaturan izin pasang APK GAGAL: " + (e.message ?: e.javaClass.simpleName))
+                toast("Tidak bisa membuka Pengaturan izin pasang APK")
+            }
+            return
+        }
+        fireInstallIntent(f)
+    }
+
+    // Prompt pemasang sistem buat berkas APK lokal: ACTION_VIEW +
+    // mime paket Android atas content:// URI dari D2FileProvider
+    // (salinan unduhan di cache media — berkas yang sama yang juga
+    // disalin ke folder Download buat user).
+    private fun fireInstallIntent(f: File) {
+        try {
+            val uri = D2FileProvider.uriForFile(this, f)
+            if (uri == null) {
+                D2Log.add("CHAT", "pasang APK GAGAL: berkas di luar root provider: " + f.path)
+                toast("Berkas APK tidak bisa dibagikan ke pemasang")
+                return
+            }
+            val it = Intent(Intent.ACTION_VIEW)
+            it.setDataAndType(uri, "application/vnd.android.package-archive")
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(it)
+            D2Log.add("CHAT", "prompt pasang APK dibuka: " + f.name)
+        } catch (e: Exception) {
+            D2Log.add("CHAT", "buka pemasang APK GAGAL: " + (e.message ?: e.javaClass.simpleName))
+            toast("Tidak bisa membuka pemasang APK")
+        }
+    }
+
     private fun closeMedia() {
         try { mediaVideo.stopPlayback() } catch (e: Exception) { /* abaikan */ }
         mediaScr.visibility = View.GONE
@@ -1257,6 +1534,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("d2cat", MODE_PRIVATE)
         serverBase = prefs.getString("server", DEFAULT_SERVER) ?: DEFAULT_SERVER
+        // v0.3.14: tema tersimpan — dibaca SEBELUM buildUi; default
+        // gelap (tampilan lama) kalau belum pernah dipilih.
+        darkTheme = prefs.getBoolean("themeDark", true)
         D2Log.init(this)
         // v0.3.10: versi dibaca dari PackageInfo — header Log lama
         // MENULIS "v0.3.8" secara hardcoded dan tetap begitu pas
@@ -1270,6 +1550,11 @@ class MainActivity : Activity() {
             }
         }
         loadConvs()
+        // v0.3.19: nama tampilan + buku telepon ikut dimuat dari
+        // prefs; nama saya dari cache lokal (auth-ok memperbarui).
+        loadPeerNames()
+        loadContacts()
+        myDisplayName = prefs.getString("myname", null)?.takeIf { it.isNotEmpty() }
         // Pasang sink UI ke service: semua pesan server mampir ke handleMsg.
         ChatService.uiSink = { text ->
             val m = try { JSONObject(text) } catch (e: Exception) { null }
@@ -1360,56 +1645,173 @@ class MainActivity : Activity() {
         connectScr = LinearLayout(this); connectScr.orientation = LinearLayout.VERTICAL
         connectScr.setBackgroundColor(WA_BG)
         connectScr.setPadding(dp(18), dp(18), dp(18), dp(18))
-        connectScr.addView(mkTitle("🐱 d2cat", 26f))
+        // v0.3.14: judul + tombol tema (☀️/🌙) di kanan atas —
+        // tema bisa diganti bahkan sebelum login.
+        val connHeadRow = LinearLayout(this); connHeadRow.orientation = LinearLayout.HORIZONTAL
+        connHeadRow.gravity = Gravity.CENTER_VERTICAL
+        connHeadRow.addView(mkTitle("🐱 d2cat", 26f), LinearLayout.LayoutParams(0, -2, 1f))
+        val bTheme0 = TextView(this)
+        bTheme0.text = if (darkTheme) "☀️" else "🌙"; bTheme0.textSize = 20f
+        bTheme0.setPadding(dp(10), dp(6), dp(2), dp(6))
+        bTheme0.setOnClickListener { toggleTheme() }
+        connHeadRow.addView(bTheme0, LinearLayout.LayoutParams(-2, -2))
+        connectScr.addView(connHeadRow)
         val subTitle = mkTitle("Chat + telpon/video, server Worker", 13f)
         subTitle.setTextColor(WA_MUTED)
         connectScr.addView(subTitle)
         fServer = mkEdit("Server (https://...)"); fServer.setText(serverBase)
         connectScr.addView(fServer, colLp())
-        val tabRow = LinearLayout(this); tabRow.orientation = LinearLayout.HORIZONTAL
-        val bTabLogin = mkBtn("Login", Color.rgb(55, 66, 72))
-        val bTabReg = mkBtn("Daftar", Color.rgb(55, 66, 72))
-        tabRow.addView(bTabLogin, LinearLayout.LayoutParams(0, -2, 1f))
-        tabRow.addView(bTabReg, LinearLayout.LayoutParams(0, -2, 1f))
-        connectScr.addView(tabRow, colLp())
-
+        // v0.3.19: layar connect sekarang LOGIN saja (pendaftaran
+        // pindah ke alur bertahap ala WA — lihat welcomeScr/regScr).
+        // Label kolomnya jujur: server menerima username ATAU email.
         loginForm = LinearLayout(this); loginForm.orientation = LinearLayout.VERTICAL
-        fLoginId = mkEdit("username / email"); fLoginPw = mkEdit("password", true)
+        fLoginId = mkEdit("Username atau email"); fLoginPw = mkEdit("password", true)
         loginForm.addView(fLoginId, colLp()); loginForm.addView(fLoginPw, colLp())
         val bLogin = mkBtn("Login")
         loginForm.addView(bLogin, colLp())
         connectScr.addView(loginForm)
-
-        regForm = LinearLayout(this); regForm.orientation = LinearLayout.VERTICAL
-        regForm.visibility = View.GONE
-        fRegUser = mkEdit("username (jadi @kamu)"); fRegEmail = mkEdit("email"); fRegPw = mkEdit("password", true)
-        regForm.addView(fRegUser, colLp()); regForm.addView(fRegEmail, colLp()); regForm.addView(fRegPw, colLp())
-        val bReg = mkBtn("Daftar & Masuk")
-        regForm.addView(bReg, colLp())
-        connectScr.addView(regForm)
+        val bToReg = TextView(this)
+        bToReg.text = "Belum punya akun? Daftar"
+        bToReg.textSize = 15f; bToReg.setTextColor(WA_ACCENT)
+        bToReg.gravity = Gravity.CENTER
+        bToReg.setPadding(0, dp(14), 0, dp(4))
+        bToReg.setOnClickListener { showRegStep(1) }
+        connectScr.addView(bToReg)
 
         connStatus = mkTitle("Belum terhubung.", 13f)
         connStatus.setTextColor(WA_MUTED)
         connectScr.addView(connStatus)
+        // Cat pertama buat user baru = layar sambutan (welcomeScr);
+        // layar ini baru tampil lewat "Masuk" / auth gagal / logout.
+        connectScr.visibility = View.GONE
         root.addView(connectScr)
 
-        bTabLogin.setOnClickListener { loginForm.visibility = View.VISIBLE; regForm.visibility = View.GONE }
-        bTabReg.setOnClickListener { loginForm.visibility = View.GONE; regForm.visibility = View.VISIBLE }
         bLogin.setOnClickListener {
             serverBase = fServer.text.toString().trim().trimEnd('/').ifEmpty { DEFAULT_SERVER }
             pendingAuth = JSONObject().put("type", "login")
                 .put("id", fLoginId.text.toString().trim())
                 .put("password", fLoginPw.text.toString())
+            fromRegistration = false
             loggedOut = false; connStatus.text = "Menghubungkan..."; startConnection()
         }
-        bReg.setOnClickListener {
-            serverBase = fServer.text.toString().trim().trimEnd('/').ifEmpty { DEFAULT_SERVER }
-            pendingAuth = JSONObject().put("type", "register")
-                .put("username", fRegUser.text.toString().trim())
-                .put("email", fRegEmail.text.toString().trim())
-                .put("password", fRegPw.text.toString())
-            loggedOut = false; connStatus.text = "Menghubungkan..."; startConnection()
+
+        // ----- v0.3.19: layar sambutan (pintu masuk user baru) -----
+        welcomeScr = LinearLayout(this); welcomeScr.orientation = LinearLayout.VERTICAL
+        welcomeScr.setBackgroundColor(WA_BG)
+        welcomeScr.setPadding(dp(24), dp(36), dp(24), dp(24))
+        welcomeScr.gravity = Gravity.CENTER_HORIZONTAL
+        val wLogo = TextView(this)
+        wLogo.text = "🐱"; wLogo.textSize = 72f; wLogo.gravity = Gravity.CENTER
+        welcomeScr.addView(wLogo)
+        val wTitle = mkTitle("Selamat datang di d2cat", 24f)
+        wTitle.setTypeface(null, android.graphics.Typeface.BOLD)
+        wTitle.gravity = Gravity.CENTER
+        welcomeScr.addView(wTitle)
+        val wSub = mkTitle("Chat + telpon/video sama sesama pengguna d2cat. Daftar sebentar, satu langkah sekali jalan.", 14f)
+        wSub.setTextColor(WA_MUTED); wSub.gravity = Gravity.CENTER
+        welcomeScr.addView(wSub)
+        val fServerW = mkEdit("Server (https://...)"); fServerW.setText(serverBase)
+        welcomeScr.addView(fServerW, colLp())
+        val bWelcomeNext = mkBtn("Lanjut")
+        welcomeScr.addView(bWelcomeNext, colLp())
+        val bToLogin = TextView(this)
+        bToLogin.text = "Sudah punya akun? Masuk"
+        bToLogin.textSize = 15f; bToLogin.setTextColor(WA_ACCENT)
+        bToLogin.gravity = Gravity.CENTER
+        bToLogin.setPadding(0, dp(14), 0, dp(4))
+        welcomeScr.addView(bToLogin)
+        root.addView(welcomeScr)
+        bWelcomeNext.setOnClickListener {
+            serverBase = fServerW.text.toString().trim().trimEnd('/').ifEmpty { DEFAULT_SERVER }
+            showRegStep(1)
         }
+        bToLogin.setOnClickListener {
+            serverBase = fServerW.text.toString().trim().trimEnd('/').ifEmpty { DEFAULT_SERVER }
+            fServer.setText(serverBase)
+            showOnly(connectScr)
+        }
+
+        // ----- v0.3.19: layar daftar BERTAHAP ala WA -----
+        // Satu langkah satu kolom: (1) nama lengkap, (2) username
+        // (dicek live ketersediaannya — dia alamat kontak/telpon),
+        // (3) email, (4) password.
+        regScr = LinearLayout(this); regScr.orientation = LinearLayout.VERTICAL
+        regScr.setBackgroundColor(WA_BG)
+        regScr.setPadding(dp(18), dp(18), dp(18), dp(18))
+        regScr.visibility = View.GONE
+        val regHead = LinearLayout(this); regHead.orientation = LinearLayout.HORIZONTAL
+        regHead.gravity = Gravity.CENTER_VERTICAL
+        val bRegBackTop = TextView(this)
+        bRegBackTop.text = "←"; bRegBackTop.textSize = 22f; bRegBackTop.setTextColor(WA_TEXT)
+        bRegBackTop.setPadding(dp(2), dp(4), dp(12), dp(4))
+        bRegBackTop.setOnClickListener { regBack() }
+        regHead.addView(bRegBackTop)
+        val regTitle = mkTitle("Daftar", 20f)
+        regTitle.setTypeface(null, android.graphics.Typeface.BOLD)
+        regHead.addView(regTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        regStepLbl = mkTitle("Langkah 1 dari 4", 13f)
+        regStepLbl.setTextColor(WA_MUTED)
+        regHead.addView(regStepLbl)
+        regScr.addView(regHead)
+        regStepTitle = mkTitle("Nama lengkap kamu", 18f)
+        regStepTitle.setTypeface(null, android.graphics.Typeface.BOLD)
+        regScr.addView(regStepTitle)
+        regStepHint = mkTitle("", 13f)
+        regStepHint.setTextColor(WA_MUTED)
+        regScr.addView(regStepHint)
+        fRegStep = mkEdit("nama lengkap")
+        regScr.addView(fRegStep, colLp())
+        regUserStatus = mkTitle("", 13f)
+        regScr.addView(regUserStatus)
+        val regBtnRow = LinearLayout(this); regBtnRow.orientation = LinearLayout.HORIZONTAL
+        bRegNext = mkBtn("Lanjut")
+        val bRegBack = mkBtn("Kembali", TH_INACTIVE)
+        regBtnRow.addView(bRegBack, LinearLayout.LayoutParams(0, -2, 1f))
+        regBtnRow.addView(bRegNext, LinearLayout.LayoutParams(0, -2, 1f))
+        regScr.addView(regBtnRow, colLp())
+        regStatus = mkTitle("", 13f)
+        regStatus.setTextColor(WA_MUTED)
+        regScr.addView(regStatus)
+        root.addView(regScr)
+        bRegBack.setOnClickListener { regBack() }
+        bRegNext.setOnClickListener { regNext() }
+        fRegStep.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (regStep == 2) scheduleUsernameCheck()
+            }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+
+        // ----- layar boot / pulihkan sesi (v0.3.18) -----
+        // Layar netral yang tampil SELAMA sesi tersimpan dipulihkan
+        // pas mulai dingin. Dulu layar pertama yang dicat selalu
+        // connectScr (form login) karena dia satu-satunya layar
+        // yang tidak GONE — form login "nongol dulu terus ngilang"
+        // tiap buka aplikasi walau token sehat. Sekarang: token
+        // ada → bootScr yang jadi cat pertama (lihat akhir
+        // buildUi), form login cuma lahir kalau memang tidak ada
+        // sesi atau auth beneran gagal (handler auth-error).
+        bootScr = LinearLayout(this); bootScr.orientation = LinearLayout.VERTICAL
+        bootScr.setBackgroundColor(WA_BG)
+        bootScr.gravity = Gravity.CENTER
+        bootScr.visibility = View.GONE
+        val bootLogo = mkTitle("🐱 d2cat", 30f)
+        bootLogo.gravity = Gravity.CENTER
+        bootScr.addView(bootLogo)
+        val bootSpin = android.widget.ProgressBar(this)
+        try {
+            bootSpin.indeterminateTintList =
+                android.content.res.ColorStateList.valueOf(WA_ACCENT)
+        } catch (e: Exception) { /* abaikan */ }
+        val bootSpinLp = LinearLayout.LayoutParams(-2, -2); bootSpinLp.topMargin = dp(16)
+        bootScr.addView(bootSpin, bootSpinLp)
+        val bootLbl = mkTitle("Memulihkan sesi...", 14f)
+        bootLbl.setTextColor(WA_MUTED)
+        bootLbl.gravity = Gravity.CENTER
+        val bootLblLp = LinearLayout.LayoutParams(-2, -2); bootLblLp.topMargin = dp(10)
+        bootScr.addView(bootLbl, bootLblLp)
+        root.addView(bootScr)
 
         // ----- layar utama (home): tab CHAT / ONLINE ala WA -----
         homeScr = LinearLayout(this); homeScr.orientation = LinearLayout.VERTICAL
@@ -1429,8 +1831,16 @@ class MainActivity : Activity() {
         val bLogout = TextView(this)
         bLogout.text = "Logout"; bLogout.textSize = 14f; bLogout.setTextColor(WA_MUTED)
         bLogout.setPadding(dp(10), dp(6), dp(4), dp(6))
+        // v0.3.14: tombol tema di header daftar chat (permintaan
+        // user: "adain tema gelap dan terang") — ikon menunjukkan
+        // tema TUJUAN: ☀️ pas gelap, 🌙 pas terang.
+        val bTheme = TextView(this)
+        bTheme.text = if (darkTheme) "☀️" else "🌙"; bTheme.textSize = 16f
+        bTheme.setPadding(dp(10), dp(6), dp(8), dp(6))
+        bTheme.setOnClickListener { toggleTheme() }
         homeHead.addView(homeTitle, LinearLayout.LayoutParams(0, -2, 1f))
         homeHead.addView(bLog, LinearLayout.LayoutParams(-2, -2))
+        homeHead.addView(bTheme, LinearLayout.LayoutParams(-2, -2))
         homeHead.addView(bLogout, LinearLayout.LayoutParams(-2, -2))
         bLog.setOnClickListener { showLog() }
         headerBar.addView(homeHead)
@@ -1467,6 +1877,23 @@ class MainActivity : Activity() {
         newRow.addView(bNewChat, LinearLayout.LayoutParams(-2, -2))
         chatsPanel.addView(newRow, colLp())
         bNewChat.setOnClickListener { startNewChat() }
+        // v0.3.19: baris aksi — Buku Telepon + Edit Profil.
+        val actionRow = LinearLayout(this); actionRow.orientation = LinearLayout.HORIZONTAL
+        actionRow.setPadding(0, dp(2), 0, dp(2))
+        fun actionBtn(label: String): TextView {
+            val t = TextView(this)
+            t.text = label; t.textSize = 15f; t.setTextColor(WA_ACCENT)
+            t.gravity = Gravity.CENTER
+            t.setPadding(dp(8), dp(8), dp(8), dp(8))
+            return t
+        }
+        val bContacts = actionBtn("📖 Buku Telepon")
+        bContacts.setOnClickListener { showContacts() }
+        val bProfile = actionBtn("👤 Profil")
+        bProfile.setOnClickListener { showEditProfile() }
+        actionRow.addView(bContacts, LinearLayout.LayoutParams(0, -2, 1f))
+        actionRow.addView(bProfile, LinearLayout.LayoutParams(0, -2, 1f))
+        chatsPanel.addView(actionRow, colLp())
         // v0.3.5: Paksa Relay (TCP) — disimpan di prefs,
         // diteruskan ke call.html lewat CallBridge.cfg() ("relay").
         // v0.3.7: tampilannya SAKLAR geser on/off (permintaan user:
@@ -1496,7 +1923,7 @@ class MainActivity : Activity() {
         relayRow.addView(relayTrack, LinearLayout.LayoutParams(dp(52), dp(30)))
         fun paintRelay() {
             val on = prefs.getBoolean("forceRelay", false)
-            relayTrackBg.setColor(if (on) WA_ACCENT else Color.rgb(55, 66, 72))
+            relayTrackBg.setColor(if (on) WA_ACCENT else TH_INACTIVE)
             relayKnobLp.gravity = if (on) Gravity.END else Gravity.START
             relayKnob.layoutParams = relayKnobLp
         }
@@ -1551,6 +1978,42 @@ class MainActivity : Activity() {
             openChat(name)
         }
 
+        // ----- v0.3.19: layar Buku Telepon -----
+        contactsScr = LinearLayout(this); contactsScr.orientation = LinearLayout.VERTICAL
+        contactsScr.setBackgroundColor(WA_BG)
+        contactsScr.visibility = View.GONE
+        val ctHead = LinearLayout(this); ctHead.orientation = LinearLayout.HORIZONTAL
+        ctHead.setBackgroundColor(WA_HEAD)
+        ctHead.gravity = Gravity.CENTER_VERTICAL
+        ctHead.setPadding(dp(6), dp(8), dp(10), dp(8))
+        val bCtBack = TextView(this)
+        bCtBack.text = "←"; bCtBack.textSize = 22f; bCtBack.setTextColor(WA_TEXT)
+        bCtBack.setPadding(dp(8), dp(4), dp(10), dp(4))
+        bCtBack.setOnClickListener { showHome(true) }
+        ctHead.addView(bCtBack)
+        val ctTitle = mkTitle("📖 Buku Telepon", 18f)
+        ctTitle.setTypeface(null, android.graphics.Typeface.BOLD)
+        ctHead.addView(ctTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        val bCtAdd = TextView(this)
+        bCtAdd.text = "＋ Tambah"; bCtAdd.textSize = 15f; bCtAdd.setTextColor(WA_ACCENT)
+        bCtAdd.setPadding(dp(8), dp(6), dp(4), dp(6))
+        bCtAdd.setOnClickListener { promptAddContact() }
+        ctHead.addView(bCtAdd)
+        contactsScr.addView(ctHead)
+        contactsList = ListView(this); contactsList.adapter = contactsAdapter
+        contactsList.setBackgroundColor(WA_BG); contactsList.divider = null
+        contactsScr.addView(contactsList, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(contactsScr)
+        contactsList.setOnItemClickListener { _, _, pos, _ ->
+            val c = contacts.getOrNull(pos) ?: return@setOnItemClickListener
+            openChat(c.username)
+        }
+        contactsList.setOnItemLongClickListener { _, _, pos, _ ->
+            val c = contacts.getOrNull(pos) ?: return@setOnItemLongClickListener false
+            showContactMenu(c)
+            true
+        }
+
         // ----- layar chat (gaya WA) -----
         chatScr = LinearLayout(this); chatScr.orientation = LinearLayout.VERTICAL
         chatScr.setBackgroundColor(WA_CHAT_BG)
@@ -1566,6 +2029,10 @@ class MainActivity : Activity() {
         chatTitle = mkTitle("@peer", 17f)
         chatTitle.setTypeface(null, android.graphics.Typeface.BOLD)
         chatTitle.setPadding(dp(10), 0, 0, 0)
+        // v0.3.19: subjudul "@username" kecil di bawah nama tampilan
+        chatSub = TextView(this)
+        chatSub.textSize = 12.5f; chatSub.setTextColor(WA_MUTED)
+        chatSub.setPadding(dp(10), 0, 0, 0)
         // v0.3.7: ikon nelpon di header chat sekarang CHIP HIJAU
         // terang (#00a884) — dulu cuma emoji polos di atas header
         // gelap, kebaca redup/mati. Sekarang jelas hidup.
@@ -1584,7 +2051,18 @@ class MainActivity : Activity() {
         val bVideo = callChip("🎥")
         headRow.addView(bBack, LinearLayout.LayoutParams(-2, -2))
         headRow.addView(chatAvatar)
-        headRow.addView(chatTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        // v0.3.19: kolom nama + subjudul; ketuk avatar/nama →
+        // info peer (termasuk "Simpan ke buku telepon").
+        val headTexts = LinearLayout(this); headTexts.orientation = LinearLayout.VERTICAL
+        headTexts.addView(chatTitle)
+        headTexts.addView(chatSub)
+        headRow.addView(headTexts, LinearLayout.LayoutParams(0, -2, 1f))
+        val peerInfoTap = View.OnClickListener {
+            val p = currentPeer
+            if (p != null) showPeerInfo(p)
+        }
+        chatAvatar.setOnClickListener(peerInfoTap)
+        headTexts.setOnClickListener(peerInfoTap)
         val chipLp1 = LinearLayout.LayoutParams(-2, -2); chipLp1.marginStart = dp(8)
         val chipLp2 = LinearLayout.LayoutParams(-2, -2); chipLp2.marginStart = dp(8)
         headRow.addView(bVoice, chipLp1)
@@ -1699,7 +2177,7 @@ class MainActivity : Activity() {
         // Pola WA: sesudah milih foto/video, tampil pratinjau + kolom
         // keterangan; frame chat baru dibuat pas Kirim ditekan.
         capScr = FrameLayout(this); capScr.visibility = View.GONE
-        capScr.setBackgroundColor(Color.rgb(11, 20, 26))
+        capScr.setBackgroundColor(WA_CHAT_BG)
         val capCol = LinearLayout(this); capCol.orientation = LinearLayout.VERTICAL
         capCol.setPadding(dp(14), dp(14), dp(14), dp(14))
         capImg = ImageView(this); capImg.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -1736,9 +2214,13 @@ class MainActivity : Activity() {
 
         // ----- layar panggilan masuk full-screen (gaya WA) -----
         incomingScr = FrameLayout(this); incomingScr.visibility = View.GONE
+        // v0.3.14: gradasi layar panggilan masuk ngikutin tema —
+        // gelap seperti dulu / terang WA pas tema terang. Tombol
+        // terima/tolak tetap lingkaran hijau/merah teks putih.
         val incBg = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.rgb(31, 44, 52), Color.rgb(11, 20, 26))
+            if (darkTheme) intArrayOf(Color.rgb(31, 44, 52), Color.rgb(11, 20, 26))
+            else intArrayOf(Color.rgb(240, 242, 245), Color.rgb(255, 255, 255))
         )
         incomingScr.background = incBg
         val incCol = LinearLayout(this); incCol.orientation = LinearLayout.VERTICAL
@@ -1752,10 +2234,10 @@ class MainActivity : Activity() {
         incAvatar.background = avBg
         incCol.addView(incAvatar, LinearLayout.LayoutParams(dp(120), dp(120)))
         incName = mkTitle("@user", 26f); incName.gravity = Gravity.CENTER
-        incName.setTextColor(Color.WHITE)
+        incName.setTextColor(if (darkTheme) Color.WHITE else WA_TEXT)
         incCol.addView(incName, colLp())
         incKind = mkTitle("Panggilan suara d2cat", 15f); incKind.gravity = Gravity.CENTER
-        incKind.setTextColor(Color.rgb(207, 216, 220))
+        incKind.setTextColor(if (darkTheme) Color.rgb(207, 216, 220) else WA_MUTED)
         incCol.addView(incKind, colLp())
         val spacer = View(this)
         incCol.addView(spacer, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -1774,12 +2256,12 @@ class MainActivity : Activity() {
         val declineCol = LinearLayout(this); declineCol.orientation = LinearLayout.VERTICAL
         declineCol.gravity = Gravity.CENTER_HORIZONTAL
         declineCol.addView(bDecline, LinearLayout.LayoutParams(dp(72), dp(72)))
-        val declineLbl = mkTitle("Tolak", 13f); declineLbl.setTextColor(Color.WHITE)
+        val declineLbl = mkTitle("Tolak", 13f); declineLbl.setTextColor(if (darkTheme) Color.WHITE else WA_TEXT)
         declineCol.addView(declineLbl)
         val acceptCol = LinearLayout(this); acceptCol.orientation = LinearLayout.VERTICAL
         acceptCol.gravity = Gravity.CENTER_HORIZONTAL
         acceptCol.addView(bAccept, LinearLayout.LayoutParams(dp(72), dp(72)))
-        val acceptLbl = mkTitle("Terima", 13f); acceptLbl.setTextColor(Color.WHITE)
+        val acceptLbl = mkTitle("Terima", 13f); acceptLbl.setTextColor(if (darkTheme) Color.WHITE else WA_TEXT)
         acceptCol.addView(acceptLbl)
         incBtnRow.addView(declineCol, LinearLayout.LayoutParams(0, -2, 1f))
         incBtnRow.addView(acceptCol, LinearLayout.LayoutParams(0, -2, 1f))
@@ -1832,7 +2314,48 @@ class MainActivity : Activity() {
         bLogClear.setOnClickListener { D2Log.clear(); refreshLogView() }
 
         setContentView(root)
+        // v0.3.18: tentukan layar PERTAMA di sini, bukan bawaan
+        // visibilitas connectScr: ada token tersimpan → layar boot
+        // yang tampil selama sesi dipulihkan (auth-ok/auth-error/
+        // syncFromService yang memindahkan ke home/login).
+        // v0.3.19: tidak ada token → layar SAMBUTAN (alur WA: user
+        // baru daftar bertahap; user lama masuk lewat "Masuk").
+        if (!prefs.getString("token", null).isNullOrEmpty()) showOnly(bootScr)
+        else showOnly(welcomeScr)
+        // v0.3.14: bar status ngikutin tema — warnanya WA_HEAD;
+        // tema terang butuh ikon status GELAP biar kebaca.
+        try {
+            window.statusBarColor = WA_HEAD
+            if (!darkTheme) {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = window.decorView.systemUiVisibility or
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+        } catch (e: Exception) { /* abaikan */ }
     }
+
+    // v0.3.14: ganti tema terang/gelap — disimpan di prefs
+    // "themeDark" (default true = tampilan lama), diterapkan
+    // dengan recreate(): semua keadaan hidup ada di ChatService
+    // + prefs, jadi activity yang lahir ulang pulih sendiri
+    // (syncFromService). Di tengah panggilan DITOLAK — WebView
+    // panggilan akan ikut mati kalau activity dibuat ulang.
+    private fun toggleTheme() {
+        if (callOverlay.visibility == View.VISIBLE || incomingScr.visibility == View.VISIBLE) {
+            toast("Akhiri panggilan dulu buat ganti tema")
+            return
+        }
+        darkTheme = !darkTheme
+        prefs.edit().putBoolean("themeDark", darkTheme).apply()
+        D2Log.add("APP", "tema diganti → " + if (darkTheme) "GELAP 🌙" else "TERANG ☀️")
+        recreate()
+    }
+
+    // v0.3.14: konteks dialog bertema aplikasi (bukan tema
+    // sistem) — AlertDialog tidak belang pas tema diganti.
+    private fun dlgCtx(): Context = android.view.ContextThemeWrapper(this,
+        if (darkTheme) android.R.style.Theme_Material_Dialog
+        else android.R.style.Theme_Material_Light_Dialog)
 
     private fun refreshLogView() {
         if (!::logText.isInitialized) return
@@ -1845,7 +2368,7 @@ class MainActivity : Activity() {
     }
 
     private fun showOnly(v: View) {
-        for (scr in listOf(connectScr, homeScr, chatScr, logScr)) scr.visibility = if (scr === v) View.VISIBLE else View.GONE
+        for (scr in listOf(connectScr, bootScr, welcomeScr, regScr, contactsScr, homeScr, chatScr, logScr)) scr.visibility = if (scr === v) View.VISIBLE else View.GONE
         // v0.3.13: terbitkan percakapan yang sedang terbuka ke
         // service — keputusan notifikasi pesan membaca ini (pesan
         // dari percakapan yang lagi dibuka tidak dinotifikasikan).
@@ -1860,6 +2383,339 @@ class MainActivity : Activity() {
         tabChatsLine.setBackgroundColor(if (chatsTab) WA_ACCENT else Color.TRANSPARENT)
         tabOnlineLine.setBackgroundColor(if (chatsTab) Color.TRANSPARENT else WA_ACCENT)
         if (chatsTab) convAdapter.notifyDataSetChanged()
+    }
+
+    // ---------- v0.3.19: alur daftar bertahap ala WA ----------
+    private fun showRegStep(step: Int) {
+        regStep = step
+        regStepLbl.text = "Langkah " + step + " dari 4"
+        regStatus.text = ""
+        regUserStatus.text = ""
+        when (step) {
+            1 -> {
+                regStepTitle.text = "Nama lengkap kamu"
+                regStepHint.text = "Nama ini yang dilihat orang di daftar chat & pas kamu nelpon."
+                fRegStep.hint = "nama lengkap"
+                fRegStep.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_PERSON_NAME
+                fRegStep.setText(regNameV)
+                bRegNext.text = "Lanjut"
+            }
+            2 -> {
+                regStepTitle.text = "Pilih username"
+                regStepHint.text = "Username = alamat kamu: orang nyari, nyimpan & nelpon kamu pakai @username ini."
+                fRegStep.hint = "username (jadi @kamu)"
+                fRegStep.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                fRegStep.setText(regUserV)
+                bRegNext.text = "Lanjut"
+                if (regUserV.isNotEmpty()) scheduleUsernameCheck()
+            }
+            3 -> {
+                regStepTitle.text = "Email kamu"
+                regStepHint.text = "Buat login cadangan — masuk bisa pakai username atau email."
+                fRegStep.hint = "email"
+                fRegStep.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                fRegStep.setText(regEmailV)
+                bRegNext.text = "Lanjut"
+            }
+            else -> {
+                regStepTitle.text = "Buat password"
+                regStepHint.text = "Minimal 4 karakter."
+                fRegStep.hint = "password"
+                fRegStep.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                fRegStep.setText(regPwV)
+                bRegNext.text = "Daftar & Masuk"
+            }
+        }
+        fRegStep.setSelection(fRegStep.text.length)
+        showOnly(regScr)
+    }
+
+    private fun regBack() {
+        when (regStep) {
+            1 -> regNameV = fRegStep.text.toString()
+            2 -> regUserV = fRegStep.text.toString()
+            3 -> regEmailV = fRegStep.text.toString()
+            else -> regPwV = fRegStep.text.toString()
+        }
+        if (regStep > 1) showRegStep(regStep - 1) else showOnly(welcomeScr)
+    }
+
+    private fun regNext() {
+        when (regStep) {
+            1 -> {
+                val v = fRegStep.text.toString().trim()
+                if (v.isEmpty()) { regStatus.text = "⚠️ Nama tidak boleh kosong"; return }
+                regNameV = v
+                showRegStep(2)
+            }
+            2 -> {
+                val v = cleanName(fRegStep.text.toString())
+                if (!v.matches(Regex("^[A-Za-z0-9_]{3,20}$"))) {
+                    regUserStatus.text = "❌ Username 3-20 huruf/angka/underscore"
+                    regUserStatus.setTextColor(TH_ERR)
+                    return
+                }
+                regUserV = v
+                // Cek terakhir sebelum lanjut: tanya server (HTTP).
+                // Ceknya gagal (jaringan) → tetap lanjut; server
+                // yang memutuskan pas register beneran.
+                bRegNext.isEnabled = false
+                regUserStatus.text = "Mengecek @" + v + "…"
+                regUserStatus.setTextColor(WA_MUTED)
+                checkUsernameHttp(v) { exists ->
+                    bRegNext.isEnabled = true
+                    if (exists == true) {
+                        regUserStatus.text = "❌ @" + v + " sudah dipakai — coba yang lain"
+                        regUserStatus.setTextColor(TH_ERR)
+                    } else {
+                        showRegStep(3)
+                    }
+                }
+            }
+            3 -> {
+                val v = fRegStep.text.toString().trim()
+                if (!v.contains("@") || !v.substringAfter("@").contains(".")) {
+                    regStatus.text = "⚠️ Format email salah"; return
+                }
+                regEmailV = v
+                showRegStep(4)
+            }
+            else -> {
+                val v = fRegStep.text.toString()
+                if (v.length < 4) { regStatus.text = "⚠️ Password minimal 4 karakter"; return }
+                regPwV = v
+                submitRegistration()
+            }
+        }
+    }
+
+    // Cek username live pas langkah 2 (debounce 700 md): tanya
+    // endpoint HTTP /api/user-exists (belum ada sesi di titik ini).
+    private fun scheduleUsernameCheck() {
+        val seq = ++regCheckSeq
+        val candidate = cleanName(fRegStep.text.toString())
+        if (candidate.isEmpty()) { regUserStatus.text = ""; return }
+        if (!candidate.matches(Regex("^[A-Za-z0-9_]{3,20}$"))) {
+            regUserStatus.text = "❌ Username 3-20 huruf/angka/underscore"
+            regUserStatus.setTextColor(TH_ERR)
+            return
+        }
+        regUserStatus.text = "Mengecek @" + candidate + "…"
+        regUserStatus.setTextColor(WA_MUTED)
+        ui.postDelayed({
+            if (seq != regCheckSeq || regStep != 2) return@postDelayed
+            if (cleanName(fRegStep.text.toString()) != candidate) return@postDelayed
+            checkUsernameHttp(candidate) { exists ->
+                if (seq != regCheckSeq || regStep != 2) return@checkUsernameHttp
+                if (cleanName(fRegStep.text.toString()) != candidate) return@checkUsernameHttp
+                when (exists) {
+                    true -> {
+                        regUserStatus.text = "❌ @" + candidate + " sudah dipakai"
+                        regUserStatus.setTextColor(TH_ERR)
+                    }
+                    false -> {
+                        regUserStatus.text = "✅ @" + candidate + " tersedia"
+                        regUserStatus.setTextColor(WA_ACCENT)
+                    }
+                    null -> regUserStatus.text = ""
+                }
+            }
+        }, 700)
+    }
+
+    // GET /api/user-exists — null = ceknya sendiri gagal (jaringan/
+    // server), true/false = jawaban server.
+    private fun checkUsernameHttp(username: String, cb: (Boolean?) -> Unit) {
+        thread {
+            var result: Boolean? = null
+            try {
+                val u = URL(serverBase.trimEnd('/') + "/api/user-exists?u=" +
+                    URLEncoder.encode(username, "UTF-8"))
+                val conn = u.openConnection() as HttpURLConnection
+                conn.connectTimeout = 6000; conn.readTimeout = 6000
+                conn.requestMethod = "GET"
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText() ?: ""
+                conn.disconnect()
+                val o = JSONObject(body)
+                if (o.optBoolean("ok")) result = o.optBoolean("exists")
+            } catch (e: Exception) { result = null }
+            val r = result
+            runOnUiThread { cb(r) }
+        }
+    }
+
+    private fun submitRegistration() {
+        pendingAuth = JSONObject().put("type", "register")
+            .put("username", regUserV)
+            .put("email", regEmailV)
+            .put("password", regPwV)
+            .put("name", regNameV)
+        fromRegistration = true
+        loggedOut = false
+        regStatus.text = "Menghubungkan..."
+        startConnection()
+    }
+
+    // ---------- v0.3.19: buku telepon (layar + dialog) ----------
+    private fun showContacts() {
+        contactsAdapter.notifyDataSetChanged()
+        showOnly(contactsScr)
+        if (contacts.isEmpty()) toast("Buku telepon masih kosong — ketuk ＋ Tambah")
+    }
+
+    private fun promptAddContact() {
+        val input = EditText(dlgCtx())
+        input.hint = "username / @username"
+        input.setSingleLine(true)
+        AlertDialog.Builder(dlgCtx())
+            .setTitle("Tambah kontak")
+            .setMessage("Cuma user yang SUDAH terdaftar yang bisa disimpan.")
+            .setView(input)
+            .setPositiveButton("Cek & Simpan") { _, _ ->
+                val name = cleanName(input.text.toString())
+                if (name.isEmpty()) {
+                    toast("Ketik username dulu")
+                } else if (name.equals(myName, ignoreCase = true)) {
+                    toast("Itu username kamu sendiri")
+                } else if (contactOf(name) != null) {
+                    toast("@" + name + " sudah ada di buku telepon")
+                } else {
+                    pendingContactCheck = name
+                    ensureConnected {
+                        sendWs(JSONObject().put("type", "user-exists").put("to", name).toString())
+                    }
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    // Langkah terakhir tambah kontak: nama simpanan (bawaan = nama
+    // profil orangnya, boleh diganti).
+    private fun promptSaveContactName(canonical: String) {
+        val input = EditText(dlgCtx())
+        input.setSingleLine(true)
+        input.setText(peerNames[canonical.lowercase()] ?: canonical)
+        input.setSelection(input.text.length)
+        AlertDialog.Builder(dlgCtx())
+            .setTitle("Simpan @" + canonical)
+            .setMessage("Nama simpanan buat kontak ini:")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                saveContact(canonical, input.text.toString())
+                toast("📖 @" + canonical + " disimpan di buku telepon")
+                if (::contactsScr.isInitialized && contactsScr.visibility == View.VISIBLE)
+                    contactsAdapter.notifyDataSetChanged()
+                if (currentPeer?.equals(canonical, ignoreCase = true) == true) refreshChatHeader()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showContactMenu(c: Contact) {
+        val items = arrayOf("✏️ Ganti nama simpanan", "📞 Panggil", "🎥 Video", "🗑 Hapus dari buku telepon")
+        AlertDialog.Builder(dlgCtx())
+            .setTitle(displayNameOf(c.username) + " (@" + c.username + ")")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> promptRenameContact(c)
+                    1 -> initiateCall(c.username, "voice")
+                    2 -> initiateCall(c.username, "video")
+                    3 -> {
+                        contacts.remove(c)
+                        saveContacts()
+                        toast("Kontak @" + c.username + " dihapus dari buku telepon")
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun promptRenameContact(c: Contact) {
+        val input = EditText(dlgCtx())
+        input.setSingleLine(true)
+        input.setText(c.savedName)
+        input.setSelection(input.text.length)
+        AlertDialog.Builder(dlgCtx())
+            .setTitle("Nama simpanan @" + c.username)
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val v = input.text.toString().trim()
+                if (v.isNotEmpty()) {
+                    c.savedName = v
+                    saveContacts()
+                    convAdapter.notifyDataSetChanged()
+                    if (currentPeer?.equals(c.username, ignoreCase = true) == true) refreshChatHeader()
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    // Info peer dari header chat: nama, @username, status online +
+    // aksi simpan ke buku telepon / panggil.
+    private fun showPeerInfo(peer: String) {
+        val inBook = contactOf(peer) != null
+        val online = onlineUsers.any { it.equals(peer, ignoreCase = true) }
+        val items = arrayOf(
+            if (inBook) "✏️ Ganti nama simpanan" else "📖 Simpan ke buku telepon",
+            "📞 Panggil", "🎥 Video"
+        )
+        AlertDialog.Builder(dlgCtx())
+            .setTitle(displayNameOf(peer))
+            .setMessage("@" + peer + if (online) " • online" else "")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        val c = contactOf(peer)
+                        if (c != null) promptRenameContact(c) else promptSaveContactName(peer)
+                    }
+                    1 -> initiateCall(peer, "voice")
+                    2 -> initiateCall(peer, "video")
+                }
+            }
+            .setNegativeButton("Tutup", null)
+            .show()
+    }
+
+    // ---------- v0.3.19: Edit Profil (nama tampilan saya) ----------
+    private fun showEditProfile() {
+        val input = EditText(dlgCtx())
+        input.setSingleLine(true)
+        input.hint = "nama lengkap"
+        input.setText(myDisplayName ?: "")
+        input.setSelection(input.text.length)
+        AlertDialog.Builder(dlgCtx())
+            .setTitle("Edit Profil")
+            .setMessage("Kamu login sebagai @" + (myName ?: "") +
+                ". Nama tampilan dilihat orang di daftar chat, kontak & layar panggilan." +
+                " Kosongkan buat kembali ke @username.")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val v = input.text.toString().trim()
+                ensureConnected {
+                    sendWs(JSONObject().put("type", "set-name").put("name", v).toString())
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    // Header chat: nama tampilan besar + "@username" kecil
+    // (+ "• online") di bawahnya, gaya WA.
+    private fun refreshChatHeader() {
+        val peer = currentPeer ?: return
+        chatTitle.text = displayNameOf(peer)
+        val online = onlineUsers.any { it.equals(peer, ignoreCase = true) }
+        chatSub.text = "@" + peer + if (online) " • online" else ""
+        chatAvatar.text = peer.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+        (chatAvatar.background as? GradientDrawable)?.setColor(avatarColor(peer))
     }
 
     // ---------- koneksi (dimiliki ChatService, bukan activity) ----------
@@ -1921,6 +2777,19 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // v0.3.17: balik dari Pengaturan izin pasang APK → kalau
+        // izinnya sudah aktif, lanjutkan prompt pasang yang
+        // tertunda; kalau belum, lupakan (user bisa ketuk lagi
+        // berkas APK-nya).
+        if (pendingInstallAwait) {
+            pendingInstallAwait = false
+            val pf = pendingInstallFile
+            pendingInstallFile = null
+            if (pf != null) {
+                if (packageManager.canRequestPackageInstalls()) fireInstallIntent(pf)
+                else toast("Izin pasang APK belum aktif — ketuk lagi berkas APK-nya buat mencoba lagi")
+            }
+        }
         ChatService.uiForeground = true
         svc?.flushPendingToUi()
         syncFromService()
@@ -1959,6 +2828,12 @@ class MainActivity : Activity() {
             "auth-ok" -> {
                 authed = true; connecting = false
                 myName = m.optString("username")
+                // v0.3.19: nama tampilan saya dari server (akun lama
+                // tanpa nama → kosong → tampil @username seperti dulu).
+                val srvName = m.optString("name", "")
+                myDisplayName = srvName.takeIf { it.isNotEmpty() }
+                prefs.edit().putString("myname", myDisplayName ?: "").apply()
+                fromRegistration = false
                 D2Log.add("AUTH", "auth-ok sampai di activity sebagai @" + (myName ?: ""))
                 val token = m.optString("token", "")
                 prefs.edit()
@@ -1984,7 +2859,15 @@ class MainActivity : Activity() {
                 toast(err)
                 // token basi → buang, tampilkan form
                 prefs.edit().remove("token").apply()
-                showOnly(connectScr)
+                // v0.3.19: pendaftaran yang gagal balik ke layar
+                // daftar (langkah terakhir) — bukan form login.
+                if (fromRegistration) {
+                    fromRegistration = false
+                    regStatus.text = "⚠️ " + err
+                    showOnly(regScr)
+                } else {
+                    showOnly(connectScr)
+                }
             }
             "users" -> {
                 val arr = m.optJSONArray("list")
@@ -1993,7 +2876,42 @@ class MainActivity : Activity() {
                     val u = arr.optString(i)
                     if (u.isNotEmpty() && u != myName) onlineUsers.add(u)
                 }
+                // v0.3.19: peta nama tampilan (payload aditif
+                // "names"). User online yang TIDAK ada di peta =
+                // tidak punya nama → entri lokalnya dibuang (nama
+                // bisa dicabut pemiliknya lewat Edit Profil).
+                val namesObj = m.optJSONObject("names")
+                var namesChanged = false
+                for (u in onlineUsers) {
+                    val n = namesObj?.optString(u, "") ?: ""
+                    val k = u.lowercase()
+                    if (n.isNotEmpty()) {
+                        if (peerNames[k] != n) { peerNames[k] = n; namesChanged = true }
+                    } else if (peerNames.remove(k) != null) namesChanged = true
+                }
+                val myN = myName?.let { namesObj?.optString(it, "") }
+                if (!myN.isNullOrEmpty() && myN != myDisplayName) {
+                    myDisplayName = myN
+                    prefs.edit().putString("myname", myN).apply()
+                }
+                if (namesChanged) {
+                    savePeerNames()
+                    convAdapter.notifyDataSetChanged()
+                    if (::contactsList.isInitialized) contactsAdapter.notifyDataSetChanged()
+                    if (currentPeer != null && chatScr.visibility == View.VISIBLE) refreshChatHeader()
+                }
                 onlineAdapter.notifyDataSetChanged()
+                if (::contactsList.isInitialized && contactsScr.visibility == View.VISIBLE)
+                    contactsAdapter.notifyDataSetChanged()
+            }
+            "profile" -> {
+                // v0.3.19: jawaban set-name (Edit Profil) — nama
+                // saya berubah; server juga broadcast users baru.
+                val n = m.optString("name", "")
+                myDisplayName = n.takeIf { it.isNotEmpty() }
+                prefs.edit().putString("myname", myDisplayName ?: "").apply()
+                toast(if (myDisplayName != null) "👤 Nama disimpan: " + myDisplayName
+                      else "👤 Nama dihapus — tampil sebagai @" + (myName ?: ""))
             }
             "chat" -> {
                 val from = m.optString("from"); val body = m.optString("body")
@@ -2008,19 +2926,23 @@ class MainActivity : Activity() {
                     (if (media != null) " [media " + media.optString("kind") + " " +
                         media.optString("id") + "]" else "") +
                     ": \"" + body.take(30) + "\"")
+                // v0.3.19: label pengirim di toast = nama tampilan
+                // (dengan @username di belakangnya kalau beda).
+                val dnFrom = displayNameOf(from)
+                val fromLabel = if (dnFrom != from) dnFrom + " (@" + from + ")" else "@" + from
                 if (media != null) {
                     addMsg(from, false, body, ts, m.optString("id"),
                         mediaId = media.optString("id"), mediaKind = media.optString("kind"),
                         mediaMime = media.optString("mime"), mediaName = media.optString("name"),
                         mediaSize = media.optLong("size"))
-                    if (!viewing) toast("💬 @" + from + ": " + when (media.optString("kind")) {
+                    if (!viewing) toast("💬 " + fromLabel + ": " + when (media.optString("kind")) {
                         "image" -> "📷 Foto"
                         "video" -> "🎬 Video"
                         else -> "📄 " + media.optString("name").ifEmpty { "File" }
                     })
                 } else {
                     addMsg(from, false, body, ts, m.optString("id"))
-                    if (!viewing) toast("💬 @" + from + ": " + body)
+                    if (!viewing) toast("💬 " + fromLabel + ": " + body)
                 }
             }
             "call-log" -> {
@@ -2036,8 +2958,11 @@ class MainActivity : Activity() {
                 if (from.isNotEmpty()) {
                     addCallLog(from, outcome, mode, ts)
                     val viewing = currentPeer == from && chatScr.visibility == View.VISIBLE
-                    if (outcome == "missed" && !viewing)
-                        toast("📞 Panggilan tak terjawab dari @" + from)
+                    if (outcome == "missed" && !viewing) {
+                        val dnF = displayNameOf(from)
+                        toast("📞 Panggilan tak terjawab dari " +
+                            if (dnF != from) dnF + " (@" + from + ")" else "@" + from)
+                    }
                 }
             }
             "chat-delete" -> {
@@ -2119,18 +3044,41 @@ class MainActivity : Activity() {
                 }
             }
             "user-exists-result" -> {
-                val want = pendingNewChat
-                pendingNewChat = null
-                if (!m.optBoolean("exists")) {
-                    val name = if (m.optString("to").isNotEmpty()) m.optString("to") else (want ?: "")
-                    AlertDialog.Builder(this)
-                        .setTitle("Tidak ditemukan")
-                        .setMessage("Nama @" + name + " belum terdaftar")
-                        .setPositiveButton("OK", null)
-                        .show()
+                // v0.3.19: nama profil target ikut dicatat (buat
+                // tampilan + nama bawaan pas disimpan jadi kontak).
+                val canon0 = m.optString("username")
+                if (canon0.isNotEmpty())
+                    rememberProfileName(canon0, m.optString("name", "").ifEmpty { null })
+                // v0.3.19: jalur BUKU TELEPON — cuma user terdaftar
+                // yang boleh disimpan; yang belum terdaftar →
+                // persis "User belum terdaftar", simpan dibatalkan.
+                val contactWant = pendingContactCheck
+                if (contactWant != null) {
+                    pendingContactCheck = null
+                    if (!m.optBoolean("exists")) {
+                        AlertDialog.Builder(dlgCtx())
+                            .setTitle("Tidak bisa disimpan")
+                            .setMessage("User belum terdaftar")
+                            .setPositiveButton("OK", null)
+                            .show()
+                    } else {
+                        val canonical = canon0.ifEmpty { m.optString("to") }
+                        if (canonical.isNotEmpty()) promptSaveContactName(canonical)
+                    }
                 } else {
-                    val canonical = m.optString("username").ifEmpty { m.optString("to") }
-                    if (canonical.isNotEmpty()) openChat(canonical)
+                    val want = pendingNewChat
+                    pendingNewChat = null
+                    if (!m.optBoolean("exists")) {
+                        val name = if (m.optString("to").isNotEmpty()) m.optString("to") else (want ?: "")
+                        AlertDialog.Builder(dlgCtx())
+                            .setTitle("Tidak ditemukan")
+                            .setMessage("Nama @" + name + " belum terdaftar")
+                            .setPositiveButton("OK", null)
+                            .show()
+                    } else {
+                        val canonical = canon0.ifEmpty { m.optString("to") }
+                        if (canonical.isNotEmpty()) openChat(canonical)
+                    }
                 }
             }
             "call-offer" -> {
@@ -2188,7 +3136,7 @@ class MainActivity : Activity() {
                     "offline" -> "@" + to + " sedang tidak online"
                     else -> "Panggilan ke @" + to + " gagal"
                 }
-                AlertDialog.Builder(this)
+                AlertDialog.Builder(dlgCtx())
                     .setTitle("Panggilan gagal")
                     .setMessage(msgText)
                     .setPositiveButton("OK", null)
@@ -2258,8 +3206,12 @@ class MainActivity : Activity() {
         // loop service yang sama sudah jalan dan tidak di-restart.
         ChatService.instance?.startRingtone()
         incAvatar.text = from.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-        incName.text = "@" + from
-        incKind.text = if (mode == "video") "Panggilan video d2cat" else "Panggilan suara d2cat"
+        // v0.3.19: nama tampilan penelpon; @username jadi keterangan
+        // kecil di baris jenis panggilan (kalau namanya beda).
+        val dn = displayNameOf(from)
+        incName.text = dn
+        incKind.text = (if (mode == "video") "Panggilan video d2cat" else "Panggilan suara d2cat") +
+            if (dn != from) " • @" + from else ""
         incomingScr.visibility = View.VISIBLE
         incomingScr.bringToFront()
         // UI panggilan masuk sudah tampil → kabari penelpon: berdering
@@ -2313,9 +3265,8 @@ class MainActivity : Activity() {
         currentPeer = peer
         // v0.3.13: percakapan dibuka → notifikasi pesannya bersih.
         ChatService.instance?.cancelMsgNotification(peer)
-        chatTitle.text = "@" + peer
-        chatAvatar.text = peer.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-        (chatAvatar.background as? GradientDrawable)?.setColor(avatarColor(peer))
+        // v0.3.19: header = nama tampilan + subjudul @username.
+        refreshChatHeader()
         convOf(peer).unread = 0
         convOf(peer).missed = 0
         saveConvs()
@@ -2651,7 +3602,7 @@ class MainActivity : Activity() {
         items.add("Salin")
         if (msg.mine) items.add("Edit")
         items.add("Hapus")
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(dlgCtx())
             .setItems(items.toTypedArray()) { _, which ->
                 when (items[which]) {
                     "Salin" -> copyMsg(msg)
@@ -2709,7 +3660,7 @@ class MainActivity : Activity() {
         input.setSelection(msg.body.length)
         input.setTextColor(WA_TEXT)
         input.setHintTextColor(WA_MUTED)
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(dlgCtx())
             .setTitle("Edit pesan")
             .setView(input)
             .setPositiveButton("Simpan") { _, _ ->
@@ -3107,8 +4058,12 @@ class ChatService : Service() {
     companion object {
         const val CHANNEL_ID = "d2cat"
         const val CALL_CHANNEL_ID = "d2cat-call"
-        // v0.3.13: channel khusus notifikasi PESAN ("Pesan d2cat").
-        const val MSG_CHANNEL_ID = "d2cat-msg"
+        // Channel khusus notifikasi PESAN ("Pesan d2cat").
+        // v0.3.17: ID BARU — channel lama sengaja bisu (v0.3.13) dan
+        // channel Android tidak bisa diubah sesudah dibuat; lihat
+        // blok pembuatan channel di onCreate.
+        const val MSG_CHANNEL_ID = "d2cat_msg_v2"
+        const val OLD_MSG_CHANNEL_ID = "d2cat-msg"
         const val NOTIF_ID = 42
         const val RING_ID = 43
         @Volatile var instance: ChatService? = null
@@ -3265,14 +4220,37 @@ class ChatService : Service() {
         callCh.enableVibration(true)
         callCh.vibrationPattern = longArrayOf(0, 1000, 800, 1000)
         nm?.createNotificationChannel(callCh)
-        // v0.3.13: channel notifikasi pesan. Bunyi channel DIMATIKAN
-        // dengan sengaja — suara pesan adalah meow yang diputar
-        // service sendiri via MediaPlayer (satu sumber bunyi, tidak
-        // dobel dengan bunyi bawaan channel).
+        // v0.3.17: channel notifikasi pesan BARU ("d2cat_msg_v2").
+        // Akar masalah perangkingan shade (screenshot user
+        // 2026-12-10 06:45, sama di dua HP): channel lama v0.3.13
+        // SENGAJA BISU (setSound(null)) karena meow diputar manual
+        // via MediaPlayer — tapi channel tanpa bunyi diperlakukan
+        // HyperOS/Android sebagai notifikasi SENYAP: diturunkan ke
+        // seksi bawah pembagi shade, di bawah notif Facebook/Lazada
+        // berumur jam, lengkap dengan lencana bel dicoret, WALAU
+        // IMPORTANCE_HIGH + MessagingStyle + when=now lengkap.
+        // Perbaikan perangkingan v0.3.15 memang tidak akan pernah
+        // menang selama channel-nya bisu. Channel tidak bisa diubah
+        // sesudah dibuat → channel BARU yang bunyinya MEOW ITU
+        // SENDIRI (res/raw/meow.wav sebagai android.resource Uri,
+        // USAGE_NOTIFICATION) + getar; channel lama dihapus. Meow
+        // manual di jalur notifikasi DICABUT (maybeNotifyChat) —
+        // sekarang sistem yang memutar meow sebagai bunyi channel
+        // pas notifikasi diposting, jadi tidak dobel.
+        val msgAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val meowResId = resources.getIdentifier("meow", "raw", packageName)
+        val msgSound = if (meowResId != 0)
+            Uri.parse("android.resource://" + packageName + "/" + meowResId)
+        else RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
         val msgCh = NotificationChannel(MSG_CHANNEL_ID, "Pesan d2cat", NotificationManager.IMPORTANCE_HIGH)
-        msgCh.setSound(null, null)
+        msgCh.setSound(msgSound, msgAttrs)
         msgCh.enableVibration(true)
         nm?.createNotificationChannel(msgCh)
+        try { nm?.deleteNotificationChannel(OLD_MSG_CHANNEL_ID) }
+        catch (e: Exception) { /* abaikan — channel lama mungkin sudah tidak ada */ }
         startFg("d2cat — menyambung…")
     }
 
@@ -3295,7 +4273,6 @@ class ChatService : Service() {
         pingThread?.interrupt()
         stopWriter()
         stopRingtone()
-        stopMeowOnce()
         client?.close()
         super.onDestroy()
     }
@@ -3928,20 +4905,22 @@ class ChatService : Service() {
         catch (e: Exception) { /* abaikan */ }
     }
 
-    // ===== v0.3.13: MEOW — suara pesan + ringtone panggilan masuk =====
+    // ===== MEOW — bunyi khas d2cat =====
     // Aset assets/meow.wav (sintesis: f0 meluncur 620→960→420 Hz,
-    // vibrato + harmonik, 0,8 dtk) diputar MediaPlayer dari service
-    // — service yang selalu hidup, jadi bunyi jalan walau activity
-    // lagi mati/background. Dua pemakai:
-    //  (1) playMeowOnce() — satu meow per pesan masuk yang lolos
-    //      keputusan notifikasi (maybeNotifyChat).
+    // vibrato + harmonik, 0,8 dtk). Dua pemakai:
+    //  (1) v0.3.17: bunyi PESAN = bunyi channel notifikasi
+    //      "d2cat_msg_v2" — berkas yang sama disalin ke
+    //      res/raw/meow.wav dan diputar SISTEM pas notifikasi
+    //      diposting (lihat pembuatan channel di onCreate). TIDAK
+    //      ada lagi pemutar manual buat pesan: channel bisu +
+    //      putar manual (cara v0.3.13) terbukti menurunkan notif
+    //      pesan ke seksi senyap shade.
     //  (2) startRingtone()/stopRingtone() — loop meow berjeda
-    //      1,2 dtk selama panggilan masuk berdering (layar dering
-    //      foreground ATAU titipan background). Pemutarnya SATU di
-    //      service: start dari jalur mana pun idempoten, stop dari
-    //      titik mana pun (terima/tolak/timeout/penelpon menutup)
-    //      mematikan loop yang sama.
-    private var meowPlayer: MediaPlayer? = null
+    //      1,2 dtk via MediaPlayer selama panggilan masuk berdering
+    //      (layar dering foreground ATAU titipan background).
+    //      Pemutarnya SATU di service: start dari jalur mana pun
+    //      idempoten, stop dari titik mana pun (terima/tolak/
+    //      timeout/penelpon menutup) mematikan loop yang sama.
     private var ringPlayer: MediaPlayer? = null
     @Volatile private var ringtoneOn = false
     private val ringRestart = Runnable { startRingCycle() }
@@ -3963,26 +4942,6 @@ class ChatService : Service() {
         } catch (e: Exception) {
             D2Log.add("SVC", "meow GAGAL disiapkan: " + (e.message ?: e.javaClass.simpleName))
             null
-        }
-    }
-
-    private fun stopMeowOnce() {
-        try { meowPlayer?.stop() } catch (e: Exception) { /* abaikan */ }
-        try { meowPlayer?.release() } catch (e: Exception) { /* abaikan */ }
-        meowPlayer = null
-    }
-
-    fun playMeowOnce() {
-        stopMeowOnce()
-        val mp = newMeowPlayer(AudioAttributes.USAGE_NOTIFICATION) ?: return
-        meowPlayer = mp
-        mp.setOnCompletionListener { stopMeowOnce() }
-        try {
-            mp.start()
-            D2Log.add("CHAT", "meow pesan diputar")
-        } catch (e: Exception) {
-            D2Log.add("CHAT", "meow pesan GAGAL diputar: " + (e.message ?: e.javaClass.simpleName))
-            stopMeowOnce()
         }
     }
 
@@ -4038,13 +4997,13 @@ class ChatService : Service() {
         return out
     }
 
-    // v0.3.13: keputusan notifikasi pesan + meow. Bunyi + notif
-    // HANYA kalau: bukan pesan sendiri, percakapan si pengirim
-    // TIDAK sedang terbuka di layar (uiOpenConv yang diterbitkan
-    // activity — frame yang percakapannya lagi dibuka dirender
-    // langsung oleh activity), dan tidak sedang di dalam
-    // panggilan (uiInCall). Selain itu frame diteruskan seperti
-    // biasa apa pun hasil keputusan ini.
+    // v0.3.13: keputusan notifikasi pesan. Notif (dan bunyi meow
+    // dari channel-nya — v0.3.17) HANYA kalau: bukan pesan sendiri,
+    // percakapan si pengirim TIDAK sedang terbuka di layar
+    // (uiOpenConv yang diterbitkan activity — frame yang
+    // percakapannya lagi dibuka dirender langsung oleh activity),
+    // dan tidak sedang di dalam panggilan (uiInCall). Selain itu
+    // frame diteruskan seperti biasa apa pun hasil keputusan ini.
     private fun maybeNotifyChat(m: JSONObject) {
         val from = m.optString("from")
         if (from.isEmpty()) return
@@ -4070,17 +5029,46 @@ class ChatService : Service() {
             }
             else -> body
         }
-        postMsgNotification(from, snippet)
-        playMeowOnce()
+        postMsgNotification(from, snippet, m.optLong("ts", 0L))
+        // v0.3.17: TIDAK ada putar meow manual di sini lagi — bunyi
+        // pesan sekarang adalah bunyi channel "d2cat_msg_v2" (meow
+        // dari res/raw) yang diputar SISTEM pas notifikasi ini
+        // diposting. Dulu service memutar sendiri via MediaPlayer
+        // dan channel-nya bisu — dan channel bisu itulah yang
+        // menurunkan notif ke seksi senyap shade.
     }
 
     private fun msgNotifId(peer: String): Int =
         3000 + (peer.trim().trimStart('@').lowercase().hashCode() and 0x3FFF)
 
+    // v0.3.15: riwayat singkat per percakapan buat MessagingStyle
+    // — isi notifikasi ditumpuk (maks 6 pesan terakhir pengirim
+    // itu), dibersihkan pas percakapannya dibuka.
+    private val msgNotifHistory = HashMap<String, MutableList<Pair<String, Long>>>()
+
     // Notifikasi pesan di channel "Pesan d2cat": judul pengirim +
     // cuplikan isi; ketuk → MainActivity dengan extra open_conv →
     // percakapan ITU yang dibuka (bukan sekadar layar utama).
-    private fun postMsgNotification(from: String, snippet: String) {
+    // v0.3.15 — perbaikan perangkingan shade (laporan user
+    // 2026-12-10: "ada chat baru notifnya ada di tengah, bukan di
+    // atas"). Kode lama cuma builder polos judul+teks: tanpa
+    // setWhen eksplisit, tanpa CATEGORY_MESSAGE, tanpa
+    // PRIORITY_HIGH, tanpa MessagingStyle. Postingan ulang dengan
+    // id yang sama lalu diperlakukan shade (apalagi HyperOS)
+    // sebagai PEMBARUAN SENYAP di tempat: notif pesan baru
+    // nongkrong di posisi lamanya di tengah dan tidak meng-alert
+    // ulang. Channel-nya sendiri sudah IMPORTANCE_HIGH dan id-nya
+    // sudah per-percakapan — yang kurang memang bahan
+    // perangkingannya. Sekarang tiap pesan baru diposting dengan
+    // when=now, kategori pesan, prioritas tinggi, alert di setiap
+    // pesan (onlyAlertOnce=false eksplisit), dan MessagingStyle
+    // ber-timestamp pesan aslinya (ts server dari frame chat).
+    // v0.3.17: postingnya sekarang di channel BARU "d2cat_msg_v2"
+    // yang BERBUNYI meow (bunyi channel = res/raw/meow.wav) —
+    // bahan perangkingan di atas tidak cukup selama channel-nya
+    // bisu, karena shade menurunkan channel bisu ke seksi senyap
+    // tanpa peduli isi notifikasinya.
+    private fun postMsgNotification(from: String, snippet: String, msgTs: Long) {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -4094,16 +5082,43 @@ class ChatService : Service() {
             this, id, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notif = Notification.Builder(this, MSG_CHANNEL_ID)
+        val now = System.currentTimeMillis()
+        val ts = if (msgTs in 1..now + 300000) msgTs else now
+        val key = from.trim().trimStart('@').lowercase()
+        val hist = synchronized(msgNotifHistory) {
+            val l = msgNotifHistory.getOrPut(key) { mutableListOf() }
+            l.add(snippet to ts)
+            while (l.size > 6) l.removeAt(0)
+            l.toList()
+        }
+        val builder = Notification.Builder(this, MSG_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle("@" + from)
             .setContentText(snippet)
             .setContentIntent(pi)
             .setAutoCancel(true)
-            .build()
+            .setWhen(now)
+            .setShowWhen(true)
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .setPriority(Notification.PRIORITY_HIGH)
+            .setOnlyAlertOnce(false)
+        if (Build.VERSION.SDK_INT >= 28) {
+            val sender = Person.Builder().setName("@" + from).build()
+            val style = Notification.MessagingStyle(
+                Person.Builder().setName("Kamu").build()
+            ).setConversationTitle("@" + from)
+            hist.forEach { (text, t) -> style.addMessage(text, t, sender) }
+            builder.setStyle(style)
+        } else {
+            @Suppress("DEPRECATION")
+            val style = Notification.MessagingStyle("Kamu")
+            hist.forEach { (text, t) -> style.addMessage(text, t, "@" + from) }
+            builder.setStyle(style)
+        }
+        val notif = builder.build()
         try {
             getSystemService(NotificationManager::class.java)?.notify(id, notif)
-            D2Log.add("CHAT", "notifikasi pesan dari @" + from + " diposting (id=" + id + ")")
+            D2Log.add("CHAT", "notifikasi pesan dari @" + from + " diposting (id=" + id + ", channel=" + MSG_CHANNEL_ID + " bunyi-meow, when=now, MessagingStyle " + hist.size + " pesan)")
         } catch (e: Exception) {
             D2Log.add("CHAT", "notifikasi pesan GAGAL diposting: " + (e.message ?: e.javaClass.simpleName))
         }
@@ -4112,7 +5127,131 @@ class ChatService : Service() {
     // Dipanggil activity pas sebuah percakapan dibuka: notifikasi
     // pesan percakapan itu sudah tidak relevan.
     fun cancelMsgNotification(peer: String) {
+        synchronized(msgNotifHistory) {
+            msgNotifHistory.remove(peer.trim().trimStart('@').lowercase())
+        }
         try { getSystemService(NotificationManager::class.java)?.cancel(msgNotifId(peer)) }
         catch (e: Exception) { /* abaikan */ }
     }
+}
+
+// ===== v0.3.17: D2FileProvider — penyedia berkas lokal =====
+// Pengganti androidx.core.content.FileProvider (proyek ini TANPA
+// androidx, jadi kelas androidx tidak tersedia). Polanya sama
+// persis: URI content://com.dfathu.d2cat.files/<root>/<path>,
+// root-rootnya dibaca dari res/xml/file_paths.xml (yang dirujuk
+// meta-data android.support.FILE_PROVIDER_PATHS di manifest), dan
+// setiap berkas yang dilayani divalidasi kanonis supaya tidak
+// bisa keluar dari root-nya (anti path-traversal). Pemakai
+// pertamanya: membagikan APK unduhan ke pemasang sistem
+// (fireInstallIntent di MainActivity).
+class D2FileProvider : ContentProvider() {
+
+    companion object {
+        const val AUTHORITY = "com.dfathu.d2cat.files"
+
+        // Pasangan (nama-root, direktori) dari file_paths.xml.
+        fun roots(ctx: Context): List<Pair<String, File>> {
+            val out = mutableListOf<Pair<String, File>>()
+            try {
+                val resId = ctx.resources.getIdentifier("file_paths", "xml", ctx.packageName)
+                if (resId == 0) return out
+                val parser = ctx.resources.getXml(resId)
+                var ev = parser.eventType
+                while (ev != XmlPullParser.END_DOCUMENT) {
+                    if (ev == XmlPullParser.START_TAG && parser.name.endsWith("-path")) {
+                        val name = parser.getAttributeValue(null, "name")
+                        val path = parser.getAttributeValue(null, "path") ?: "."
+                        val base: File? = when (parser.name) {
+                            "files-path" -> ctx.filesDir
+                            "cache-path" -> ctx.cacheDir
+                            "external-files-path" -> ctx.getExternalFilesDir(null)
+                            "external-path" -> Environment.getExternalStorageDirectory()
+                            else -> null
+                        }
+                        if (name != null && base != null) out.add(name to File(base, path))
+                    }
+                    ev = parser.next()
+                }
+            } catch (e: Exception) { /* root kosong → uriForFile null */ }
+            return out
+        }
+
+        // content:// URI buat sebuah berkas lokal, atau null kalau
+        // berkasnya di luar semua root file_paths.xml.
+        fun uriForFile(ctx: Context, file: File): Uri? {
+            val canon = try { file.canonicalFile } catch (e: Exception) { return null }
+            var bestTag: String? = null
+            var bestBase: File? = null
+            for ((tag, baseDir) in roots(ctx)) {
+                val b = try { baseDir.canonicalFile } catch (e: Exception) { continue }
+                if (canon.path.startsWith(b.path + File.separator)) {
+                    if (bestBase == null || b.path.length > bestBase.path.length) {
+                        bestTag = tag; bestBase = b
+                    }
+                }
+            }
+            val tag = bestTag ?: return null
+            val base = bestBase ?: return null
+            val rel = canon.path.substring(base.path.length + 1)
+            val b = Uri.Builder().scheme("content").authority(AUTHORITY).appendPath(tag)
+            rel.split(File.separatorChar).forEach { seg -> if (seg.isNotEmpty()) b.appendPath(seg) }
+            return b.build()
+        }
+    }
+
+    override fun onCreate(): Boolean = true
+
+    // URI → berkas, dengan validasi kanonis anti-traversal.
+    private fun fileFor(uri: Uri): File {
+        val ctx = context ?: throw FileNotFoundException("provider tanpa context")
+        val segs = uri.pathSegments
+        if (segs.size < 2) throw FileNotFoundException("uri tidak lengkap: " + uri)
+        val baseDir = roots(ctx).firstOrNull { it.first == segs[0] }?.second
+            ?: throw FileNotFoundException("root tidak dikenal: " + segs[0])
+        val base = baseDir.canonicalFile
+        val f = File(base, segs.drop(1).joinToString(File.separator)).canonicalFile
+        if (!f.path.startsWith(base.path + File.separator)) {
+            throw FileNotFoundException("di luar root: " + uri)
+        }
+        if (!f.isFile) throw FileNotFoundException("bukan berkas: " + uri)
+        return f
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        if (!mode.contains('r')) throw FileNotFoundException("mode tulis tidak didukung")
+        return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    override fun getType(uri: Uri): String? {
+        val ext = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() ?: ""
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+    }
+
+    override fun query(
+        uri: Uri, projection: Array<String>?, selection: String?,
+        selectionArgs: Array<String>?, sortOrder: String?
+    ): Cursor? {
+        val f = try { fileFor(uri) } catch (e: Exception) { return null }
+        val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val cursor = MatrixCursor(cols)
+        val row = cols.map { col ->
+            when (col) {
+                OpenableColumns.DISPLAY_NAME -> f.name as Any
+                OpenableColumns.SIZE -> f.length() as Any
+                else -> null
+            }
+        }
+        cursor.addRow(row.toTypedArray())
+        return cursor
+    }
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? =
+        throw UnsupportedOperationException("provider baca-saja")
+
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?): Int = 0
+
+    override fun update(
+        uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<String>?
+    ): Int = 0
 }

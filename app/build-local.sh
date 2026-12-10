@@ -6,8 +6,8 @@ KOTLINC=~/android-toolchain/kotlinc/bin/kotlinc
 BT=~/android-toolchain/sdk/build-tools/34.0.0
 AJ=~/android-toolchain/sdk/platforms/android-34/android.jar
 KEYSTORE=~/workspace/wacall-signing/d2cat.keystore
-VERSION_CODE=16
-VERSION_NAME=0.3.13
+VERSION_CODE=22
+VERSION_NAME=0.3.19
 
 export JAVA_HOME=$JDK PATH=$JDK/bin:$PATH
 cd "$(dirname "$0")"

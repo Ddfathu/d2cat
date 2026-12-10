@@ -678,6 +678,124 @@ class Client {
     console.log("SKIP  zombie prune test (mode live — jendela live tetap 60 dtk)");
   }
 
+  // --- v0.3.19: NAMA TAMPILAN + kompatibilitas akun format lama ---
+  // A dan B di atas terdaftar TANPA field name (persis klien lama):
+  // record mereka format lama. Yang dibuktikan di sini:
+  // (1) login ulang akun lama tetap jalan, auth-ok name-nya null;
+  // (2) akun BARU daftar DENGAN nama → name di auth-ok;
+  // (3) frame users membawa peta "names" (yang tanpa nama absen);
+  // (4) user-exists-result membawa name — online maupun offline;
+  // (5) set-name: frame "profile" ke pengirim + broadcast names
+  //     baru + bertahan sesudah login ulang (email & token);
+  // (6) akun format lama bisa pasang nama belakangan (Edit Profil);
+  // (7) HTTP GET /api/user-exists (cek username langkah daftar APK).
+  {
+    const N = "nama" + stamp;
+    const NAME1 = "Nama Panjang " + stamp;
+    const NAME2 = "Ganti Nama " + stamp;
+    const HTTP_BASE = BASE.replace(/^ws/, "http");
+    // Klien seksi ini RAJIN PING + serba BARU: socket "a" yang asli
+    // sudah lama diam (seksi zombie menunggu 20 dtk) dan dalam mode
+    // lokal jendela pangkas cuma 4 dtk — alarm menutup socket basi
+    // (perilaku server yang BENAR; APK asli juga rajin ping).
+    const keepAlive = (c) => setInterval(() => { try { c.send({ type: "ping" }); } catch (e) {} }, 700);
+
+    const bL = new Client("BL"); await bL.opened;
+    bL.send({ type: "login", id: B, password: "rahasia2" });
+    const bAuth2 = await bL.expect((m) => m.type === "auth-ok", "nama: akun format lama B login ulang");
+    ok(bAuth2 && (bAuth2.name === null || bAuth2.name === undefined),
+      "nama: auth-ok akun format lama name=null (tampilan jatuh ke username)",
+      JSON.stringify(bAuth2));
+    bL.close();
+
+    // Pengamat: koneksi BARU buat akun lama A (auth pakai token
+    // sesi dari register awal — bukti sesi lama tetap sah).
+    const a2 = new Client("A2"); await a2.opened;
+    const pingA2 = keepAlive(a2);
+    a2.send({ type: "auth", token: aToken });
+    const a2Auth = await a2.expect((m) => m.type === "auth-ok" && m.username === A, "nama: A login lagi pakai token lama");
+    ok(a2Auth && (a2Auth.name === null || a2Auth.name === undefined),
+      "nama: auth token akun format lama name=null", JSON.stringify(a2Auth));
+
+    const n1 = new Client("N1"); await n1.opened;
+    const pingN1 = keepAlive(n1);
+    n1.send({ type: "register", username: N, email: N + "@test.local", password: "rahasian", name: NAME1 });
+    const nAuth = await n1.expect((m) => m.type === "auth-ok", "nama: N daftar dengan nama");
+    ok(nAuth && nAuth.name === NAME1, "nama: auth-ok register membawa name", JSON.stringify(nAuth));
+    const nToken = nAuth && nAuth.token;
+    const nCanon = nAuth && nAuth.username;
+
+    n1.send({ type: "users" });
+    const u1 = await n1.expectNew((m) => m.type === "users", "nama: N minta daftar users");
+    ok(u1 && u1.names && u1.names[nCanon] === NAME1,
+      "nama: users.names memuat nama N", JSON.stringify(u1 && u1.names));
+    ok(u1 && !(B in (u1.names || {})), "nama: users.names TIDAK memuat B (akun tanpa nama)");
+
+    a2.send({ type: "user-exists", to: N });
+    const ue1 = await a2.expectNew(
+      (m) => m.type === "user-exists-result" && m.to === N,
+      "nama: A cek user-exists N (online)"
+    );
+    ok(ue1 && ue1.exists === true && ue1.online === true && ue1.name === NAME1,
+      "nama: user-exists-result online membawa name", JSON.stringify(ue1));
+
+    n1.send({ type: "set-name", name: NAME2 });
+    const prof = await n1.expectNew((m) => m.type === "profile", "nama: N menerima frame profile");
+    ok(prof && prof.name === NAME2, "nama: profile membawa nama baru", JSON.stringify(prof));
+    const u2 = await a2.expectNew(
+      (m) => m.type === "users" && m.names && Object.values(m.names).includes(NAME2),
+      "nama: A menerima broadcast users berisi nama baru N",
+      "broadcast names baru", 8000
+    );
+    ok(!!u2, "nama: broadcast names sesudah set-name sampai ke klien lain");
+
+    n1.close(); clearInterval(pingN1);
+    let ue2 = null;
+    for (let t = 0; t < 8 && !ue2; t++) {
+      a2.send({ type: "user-exists", to: N });
+      const r = await a2.expectNew(
+        (m) => m.type === "user-exists-result" && m.to === N,
+        "nama: poll user-exists N", "ue offline poll", 3000
+      );
+      if (r && r.online === false) ue2 = r;
+      else await sleep(400);
+    }
+    ok(ue2 && ue2.exists === true && ue2.name === NAME2,
+      "nama: user-exists-result offline membawa name dari record Accounts",
+      JSON.stringify(ue2));
+
+    const n2 = new Client("N2"); await n2.opened;
+    n2.send({ type: "login", id: N + "@test.local", password: "rahasian" });
+    const n2Auth = await n2.expect((m) => m.type === "auth-ok", "nama: N login pakai email");
+    ok(n2Auth && n2Auth.name === NAME2, "nama: login via email membawa name", JSON.stringify(n2Auth));
+    n2.close();
+
+    const n3 = new Client("N3"); await n3.opened;
+    n3.send({ type: "auth", token: nToken });
+    const n3Auth = await n3.expect((m) => m.type === "auth-ok", "nama: N auth pakai token sesi lama");
+    ok(n3Auth && n3Auth.name === NAME2, "nama: auth token membawa name (sesi lama tetap sah)", JSON.stringify(n3Auth));
+    n3.close();
+
+    a2.send({ type: "set-name", name: "Si A " + stamp });
+    const profA = await a2.expectNew((m) => m.type === "profile", "nama: A (akun lama) set-name");
+    ok(profA && profA.name === "Si A " + stamp, "nama: akun format lama bisa pasang nama belakangan", JSON.stringify(profA));
+    clearInterval(pingA2);
+    a2.close();
+
+    try {
+      const r1 = await fetch(HTTP_BASE + "/api/user-exists?u=" + encodeURIComponent(N));
+      const d1 = await r1.json();
+      ok(d1.ok === true && d1.exists === true && d1.name === NAME2,
+        "nama: HTTP /api/user-exists user terdaftar + name", JSON.stringify(d1));
+      const r2 = await fetch(HTTP_BASE + "/api/user-exists?u=belumada" + stamp);
+      const d2 = await r2.json();
+      ok(d2.ok === true && d2.exists === false && d2.name === null,
+        "nama: HTTP /api/user-exists user tak dikenal exists=false", JSON.stringify(d2));
+    } catch (e) {
+      ok(false, "nama: HTTP /api/user-exists error: " + e.message);
+    }
+  }
+
   a.close(); b.close();
   await sleep(300);
   console.log(failures === 0 ? "\nALL TESTS PASSED" : "\n" + failures + " TEST(S) FAILED");

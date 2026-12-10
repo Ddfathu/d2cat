@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v0.3.17: root-root yang boleh dilayani D2FileProvider
+     (pola file_paths standar; dibaca provider dari meta-data
+     android.support.FILE_PROVIDER_PATHS di manifest).
+     cache/media = tempat unduhan media d2cat (termasuk APK hasil
+     terima file), downloads = folder Download publik HP. -->
+<paths>
+    <cache-path name="cache" path="media/" />
+    <files-path name="files" path="." />
+    <external-files-path name="extfiles" path="." />
+    <external-path name="downloads" path="Download/" />
+</paths>

@@ -7,11 +7,20 @@
 // bisa gagal nyambung media — batas yang disadari).
 //
 // Protokol WebSocket (JSON) di /ws:
-//   -> {type:"register",username,email,password}
+//   -> {type:"register",username,email,password[,name]}
 //   -> {type:"login",id,password}        id = username ATAU email
 //   -> {type:"auth",token[,media:true]}  login ulang pakai token sesi
-//   <- {type:"auth-ok",username,token} | {type:"auth-error",error}
-//   <- {type:"users",list:[username...]}  (presence, key = username)
+//   <- {type:"auth-ok",username,token[,name]} | {type:"auth-error",error}
+//   <- {type:"users",list:[username...],names:{username:nama}}
+//        (presence, key = username; v0.3.19: "names" ADITIF — peta
+//        nama tampilan buat user online yang PUNYA nama; user tanpa
+//        nama tidak muncul di peta, klien jatuh ke username)
+//   -> {type:"set-name",name}  (v0.3.19: Edit Profil — ganti nama
+//      tampilan sendiri)  <- {type:"profile",name} + broadcast users
+// HTTP: GET /api/user-exists?u=<username> (v0.3.19) — cek username
+//   buat langkah daftar APK (belum ada sesi): {ok,exists,username,
+//   name}. Cuma membaca Accounts; yang dibuka memang data publik
+//   (username + nama tampilan).
 //   -> {type:"chat",to,body[,id][,media]}  <- {type:"chat",from,body,ts[,media]}
 //      (v0.3.5: media = {id,kind:"image"|"video"|"file",mime,size,name?}
 //       — file-nya SUDAH di-upload duluan lewat POST /api/upload,
@@ -53,7 +62,7 @@
 //      membawa "id" = id pesan milik pengirim, supaya peer bisa
 //      mencocokkan delete/edit ini ke bubble yang benar.)
 //   -> {type:"user-exists",to}   (v0.3: cek buat "chat baru")
-//      <- {type:"user-exists-result",to,exists,online,username}
+//      <- {type:"user-exists-result",to,exists,online,username[,name]}
 //   -> {type:"call-start",to,mode}   pra-cek panggilan (v0.2):
 //      <- {type:"call-ok",to,mode}            target terdaftar + online
 //      <- {type:"call-failed",reason,to}      reason: "not_registered"|"offline"
@@ -104,6 +113,15 @@ function normName(u) {
 // Bentuk bersih buat tampilan/echo: kapital dipertahankan.
 function cleanName(u) {
   return String(u || "").trim().replace(/^@+/, "").trim();
+}
+// v0.3.19: nama tampilan (nama lengkap) — teks bebas pendek: trim,
+// spasi beruntun dirapikan, maks 50 char. Kosong → null: akun tanpa
+// nama tampil jatuh ke username, persis perilaku lama (record akun
+// lama memang tidak punya field ini — skema aditif, tidak ada
+// migrasi, sesi/token lama tetap sah).
+function cleanDisplayName(s) {
+  const v = String(s || "").trim().replace(/\s+/g, " ").slice(0, 50);
+  return v || null;
 }
 
 const USER_RE = /^[a-zA-Z0-9_]{3,20}$/;
@@ -220,6 +238,7 @@ export class Accounts {
     if (path === "/verify") return jresp(await this.verify(body));
     if (path === "/session") return jresp(await this.session(body));
     if (path === "/exists") return jresp(await this.exists(body));
+    if (path === "/set-name") return jresp(await this.setName(body));
     return jresp({ ok: false, error: "unknown accounts path" }, 404);
   }
   async newSession(username) {
@@ -231,6 +250,9 @@ export class Accounts {
     const username = cleanName(b.username);
     const email = String(b.email || "").trim();
     const password = String(b.password || "");
+    // v0.3.19: nama lengkap (opsional — klien lama tidak mengirimnya;
+    // record cuma membawa field "name" kalau memang ada isinya).
+    const name = cleanDisplayName(b.name);
     if (!USER_RE.test(username)) return { ok: false, error: "Username 3-20 huruf/angka/underscore" };
     if (!EMAIL_RE.test(email)) return { ok: false, error: "Format email salah" };
     if (password.length < 4) return { ok: false, error: "Password minimal 4 karakter" };
@@ -240,10 +262,12 @@ export class Accounts {
     if (await this.state.storage.get("e:" + el)) return { ok: false, error: "Email sudah terdaftar" };
     const salt = randHex(16);
     const hash = await hashPw(salt, password);
-    await this.state.storage.put("u:" + ul, { username, email, salt, hash });
+    const rec = { username, email, salt, hash };
+    if (name) rec.name = name;
+    await this.state.storage.put("u:" + ul, rec);
     await this.state.storage.put("e:" + el, ul);
     const token = await this.newSession(username);
-    return { ok: true, username, token };
+    return { ok: true, username, token, name };
   }
   async verify(b) {
     // id dibersihkan dulu: "@ddfathu" yang diketik user BUKAN email —
@@ -261,20 +285,43 @@ export class Accounts {
     const hash = await hashPw(rec.salt, password);
     if (hash !== rec.hash) return { ok: false, error: "Password salah" };
     const token = await this.newSession(rec.username);
-    return { ok: true, username: rec.username, token };
+    // v0.3.19: nama ikut pulang (null buat akun lama tanpa nama).
+    return { ok: true, username: rec.username, token, name: rec.name || null };
   }
   async session(b) {
     const token = String(b.token || "");
     if (!token) return { ok: false, error: "Token kosong" };
     const username = await this.state.storage.get("s:" + token);
     if (!username) return { ok: false, error: "Sesi tidak valid, login lagi" };
-    return { ok: true, username };
+    // v0.3.19: ambil record buat nama (sesi lama tetap sah — record
+    // lama cuma tidak punya "name", hasilnya null).
+    const rec = await this.state.storage.get("u:" + String(username).toLowerCase());
+    return { ok: true, username, name: (rec && rec.name) || null };
   }
   async exists(b) {
     const username = normName(b.username);
     if (!username) return { ok: false, error: "Username kosong" };
     const rec = await this.state.storage.get("u:" + username);
-    return { ok: true, exists: !!rec, username: rec ? rec.username : null };
+    return {
+      ok: true,
+      exists: !!rec,
+      username: rec ? rec.username : null,
+      name: rec ? (rec.name || null) : null,
+    };
+  }
+  // v0.3.19: Edit Profil — ganti nama tampilan. Dipanggil hub buat
+  // socket yang SUDAH terautentikasi (username dari lampiran
+  // socket, bukan dari klien). Nama kosong → field dihapus (tampilan
+  // kembali ke username).
+  async setName(b) {
+    const username = normName(b.username || "");
+    if (!username) return { ok: false, error: "Username kosong" };
+    const rec = await this.state.storage.get("u:" + username);
+    if (!rec) return { ok: false, error: "Akun tidak ditemukan" };
+    const name = cleanDisplayName(b.name);
+    if (name) rec.name = name; else delete rec.name;
+    await this.state.storage.put("u:" + username, rec);
+    return { ok: true, username: rec.username, name };
   }
 }
 
@@ -417,6 +464,13 @@ export class Hub {
   findOnline(to) {
     const s = this.mainSocketOf(to);
     return s ? this.att(s).username : null;
+  }
+  // v0.3.19: nama tampilan user yang lagi online (dari lampiran
+  // socket-nya — diisi pas auth dari record Accounts).
+  nameOf(username) {
+    const s = this.mainSocketOf(username);
+    if (!s) return null;
+    return this.att(s).name || null;
   }
   // ---- antrean pesan offline (per user, maks 200, urutan masuk) ----
   async storeOffline(canonical, from, body, ts, media, id) {
@@ -579,12 +633,18 @@ export class Hub {
   // klien lain menampilkannya sebagai masih online (presence basi).
   broadcastUsers(excludeWs) {
     const set = new Set();
+    // v0.3.19: peta nama tampilan (aditif) — cuma user yang PUNYA
+    // nama; sisanya jatuh ke username di klien, seperti dulu.
+    const names = {};
     for (const ws of this.sockets()) {
       if (ws === excludeWs) continue;
       const a = this.att(ws);
-      if (a.authed && !a.media && a.username && !this.stale(a)) set.add(a.username);
+      if (a.authed && !a.media && a.username && !this.stale(a)) {
+        set.add(a.username);
+        if (a.name) names[a.username] = a.name;
+      }
     }
-    const msg = { type: "users", list: [...set].sort() };
+    const msg = { type: "users", list: [...set].sort(), names };
     for (const ws of this.sockets()) {
       if (ws === excludeWs) continue;
       const a = this.att(ws);
@@ -613,7 +673,7 @@ export class Hub {
         return;
       }
       const media = !!msg.media;
-      ws.serializeAttachment({ authed: true, media, username: r.username, seen: Date.now() });
+      ws.serializeAttachment({ authed: true, media, username: r.username, name: r.name || null, seen: Date.now() });
       await this.ensureAlarm();
       if (!media) {
         // satu koneksi utama per akun: koneksi lama diganti
@@ -626,7 +686,7 @@ export class Hub {
           }
         }
       }
-      this.send(ws, { type: "auth-ok", username: r.username, token: r.token || msg.token || null });
+      this.send(ws, { type: "auth-ok", username: r.username, token: r.token || msg.token || null, name: r.name || null });
       if (!media) {
         this.broadcastUsers();
         // antar pesan yang masuk selama user ini offline (sesudah auth-ok)
@@ -644,11 +704,33 @@ export class Hub {
     if (msg.type === "ping") { this.send(ws, { type: "pong" }); return; }
     if (msg.type === "users") {
       const set = new Set();
+      const names = {};
       for (const s of this.sockets()) {
         const sa = this.att(s);
-        if (sa.authed && !sa.media && sa.username) set.add(sa.username);
+        if (sa.authed && !sa.media && sa.username) {
+          set.add(sa.username);
+          if (sa.name) names[sa.username] = sa.name;
+        }
       }
-      this.send(ws, { type: "users", list: [...set].sort() });
+      this.send(ws, { type: "users", list: [...set].sort(), names });
+      return;
+    }
+    if (msg.type === "set-name") {
+      // v0.3.19: Edit Profil — ganti nama tampilan sendiri. Nama
+      // disimpan di record Accounts; lampiran socket diperbarui,
+      // pengirim dapat "profile", semua klien online dapat daftar
+      // users baru (payload "names") biar nama barunya langsung
+      // kelihatan di mana-mana.
+      const r = await this.accountsCall("/set-name", { username: a.username, name: msg.name });
+      if (r && r.ok) {
+        const na = this.att(ws);
+        na.name = r.name || null;
+        try { ws.serializeAttachment(na); } catch (e) { /* abaikan */ }
+        this.send(ws, { type: "profile", name: r.name || null });
+        this.broadcastUsers();
+      } else {
+        this.send(ws, { type: "error", error: (r && r.error) || "Gagal menyimpan nama" });
+      }
       return;
     }
     const to = cleanName(msg.to);
@@ -656,7 +738,7 @@ export class Hub {
       // Cek buat "chat baru": terdaftar? online? (username kanonik disertakan)
       const canonical = this.findOnline(to);
       if (canonical) {
-        this.send(ws, { type: "user-exists-result", to, exists: true, online: true, username: canonical });
+        this.send(ws, { type: "user-exists-result", to, exists: true, online: true, username: canonical, name: this.nameOf(to) });
         return;
       }
       const ex = await this.accountsCall("/exists", { username: to });
@@ -665,6 +747,7 @@ export class Hub {
         type: "user-exists-result", to,
         exists, online: false,
         username: exists ? ex.username : null,
+        name: exists ? (ex.name || null) : null,
       });
       return;
     }
@@ -810,42 +893,186 @@ export class Hub {
 const PAGE = `<!doctype html>
 <html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>d2cat — tes web</title>
+<title>d2cat</title>
 <style>
-body{font-family:system-ui,sans-serif;margin:0;background:#0b141a;color:#e9edef}
-header{background:#1f2c34;padding:10px 14px;font-weight:700}
-main{max-width:760px;margin:0 auto;padding:12px}
-input,button{font-size:15px;padding:9px;border-radius:8px;border:1px solid #2a3942;background:#1f2c34;color:#e9edef}
-button{background:#00a884;border:none;cursor:pointer;font-weight:600}
-button.red{background:#c0392b} button.grey{background:#374248}
+/* v0.3.14: TEMA terang/gelap lewat CSS variables — kelas "light"
+   di <html> dipasang applyThemeWeb() dari pilihan tersimpan
+   localStorage "d2cat-theme". Cermin tema di APK.
+   v0.3.18: PARITAS VISUAL dengan APK (v0.3.17) — token warna +
+   geometri disalin dari MainActivity.kt (WA_HEAD / WA_BG /
+   WA_CHAT_BG / WA_BUBBLE_* / WA_INPUT / TH_* persis), struktur
+   ala aplikasi: header bar, tab berunderline aksen, baris
+   percakapan avatar + dua baris + badge, bubble dengan jam di
+   ekor teks, pill input + tombol kirim bulat, overlay panggilan
+   & panggilan masuk layar penuh ala call.html APK. :root =
+   palet gelap WA (bawaan aplikasi); :root.light = palet terang. */
+:root{--bg:#111b21;--head:#1f2c34;--panel:#111b21;--chatbg:#0b141a;--field:#1f2c34;--pill:#2a3942;--border:#2a3942;--text:#e9edef;--muted:#8696a0;--peer:#1f2c34;--me:#005c4b;--accent:#00a884;--read:#53bdeb;--tick:#aab6bc;--errtick:#ff8a80;--err:#ff7b72;--callred:#ff7b72;--inactive:#374248;--grey:#374248;--greytext:#fff;--tile:#263238;--danger:#e01e26;--link:#7fd4ff;--incbg2:#0b141a}
+:root.light{--bg:#f0f2f5;--head:#f0f2f5;--panel:#ffffff;--chatbg:#efeae2;--field:#f0f2f5;--pill:#f0f2f5;--border:#d1d7db;--text:#111b21;--muted:#667781;--peer:#ffffff;--me:#d9fdd3;--accent:#00a884;--read:#53bdeb;--tick:#667781;--errtick:#d32f2f;--err:#d32f2f;--callred:#d32f2f;--inactive:#8696a0;--grey:#8696a0;--greytext:#fff;--tile:#e9edef;--danger:#e01e26;--link:#027eb5;--incbg2:#ffffff}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{font-family:system-ui,sans-serif;margin:0;background:var(--bg);color:var(--text);display:flex;flex-direction:column;height:100dvh}
+header{background:var(--head);padding:10px 14px;font-weight:700;font-size:20px;display:flex;align-items:center;flex:none}
+header .sp{flex:1}
+#bTheme{background:transparent;border:none;color:var(--text);font-size:14px;font-weight:400;cursor:pointer;padding:6px 2px 6px 10px}
+main{flex:1;display:flex;flex-direction:column;width:100%;max-width:760px;margin:0 auto;min-height:0;background:var(--panel)}
+input,button{font-size:15px;font-family:inherit}
+input{background:var(--field);color:var(--text);border:none;border-radius:10px;padding:10px 12px;outline:none}
+input::placeholder{color:var(--muted)}
+button{background:#00a884;border:none;cursor:pointer;font-weight:600;color:#fff;border-radius:10px;padding:10px}
+button.red{background:#c0392b} button.grey{background:var(--grey);color:var(--greytext)}
 /* v0.3.7: tombol PANGGILAN selalu hijau terang + teks putih —
    tidak boleh kelihatan abu/mati (user: "orang awam ngira mati
    tuh tombol"). Abu-abu cuma buat tombol non-panggilan. */
 #bVoice,#bVideo,#bDialVoice,#bDialVideo{background:#00a884;color:#fff}
 .row{display:flex;gap:8px;margin:6px 0}.row>*{flex:1}
-#users button,#convs button{display:block;width:100%;text-align:left;margin:4px 0;background:#1f2c34}
-.badge{background:#00a884;color:#fff;border-radius:10px;padding:0 7px;font-size:12px;margin-left:6px}
-.snip{color:#8696a0;font-size:13px}
-#chat{height:38vh;overflow-y:auto;background:#111b21;border-radius:10px;padding:10px;margin:8px 0}
-.msg{margin:4px 0}.me{text-align:right}.me span{background:#005c4b}
-.msg span{display:inline-block;background:#1f2c34;padding:7px 10px;border-radius:10px;max-width:80%}
-video{background:#000;border-radius:10px;width:48%}
 .hide{display:none}
-#status,#status2{color:#8696a0;font-size:13px;margin:6px 0}
+.snip{color:var(--muted);font-size:13px;padding:8px 14px}
+#status,#status2{color:var(--muted);font-size:13px}
+/* --- layar boot / pulihkan sesi (v0.3.18): cat PERTAMA halaman.
+   Dulu #authBox tampil secara bawaan dan baru disembunyikan pas
+   auth-ok sampai → form login "nongol dulu terus ngilang" walau
+   sesi tersimpan sehat. Sekarang render awal = layar loading
+   ini; form login cuma muncul kalau memang tidak ada token
+   tersimpan atau auth tokennya beneran gagal. --- */
+#bootBox{padding:18px;flex:1;background:var(--panel)}
+#bootBox:not(.hide){display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center}
+#bootBox .bigtitle{font-size:26px;font-weight:700}
+.bootspin{width:34px;height:34px;border-radius:50%;border:4px solid var(--border);border-top-color:var(--accent);animation:bootspin 0.9s linear infinite}
+@keyframes bootspin{to{transform:rotate(360deg)}}
+#bootStatus{color:var(--muted);font-size:13px}
+/* --- layar masuk/daftar (cermin layar connect APK) --- */
+#authBox{padding:18px;overflow-y:auto;flex:1;background:var(--panel)}
+#authBox .bigtitle{font-size:26px;font-weight:700}
+#authBox .subtitle{color:var(--muted);font-size:13px;margin:2px 0 10px}
+#authBox .row{margin:8px 0}
+#status{margin-top:10px}
+/* --- layar utama: strip status + tab CHAT/ONLINE ala WA --- */
+#appBox:not(.hide){display:flex;flex-direction:column;flex:1;min-height:0}
+#status2{padding:6px 14px 2px}
+.tabrow{display:flex;background:var(--head);flex:none}
+.tabrow button{flex:1;background:transparent;border:none;border-radius:0;color:var(--muted);font-size:15px;font-weight:700;padding:10px 0 8px;border-bottom:3px solid transparent;cursor:pointer}
+.tabrow button.grey{background:transparent;color:var(--muted);border-bottom-color:transparent}
+.tabrow button:not(.grey){color:var(--accent);border-bottom-color:var(--accent)}
+/* --- panel Chat --- */
+#tabChat{overflow-y:auto;flex:1;min-height:0}
+#tabChat:not(.hide){display:flex;flex-direction:column}
+.newrow{display:flex;gap:8px;padding:10px 14px 2px}
+.newrow input{flex:1;min-width:0}
+.newrow button{flex:none;padding:10px 18px}
+.relayrow{display:flex;flex-direction:row-reverse;align-items:center;gap:10px;padding:8px 14px 2px}
+.hint{color:var(--muted);font-size:13px;padding:10px 14px 2px}
+/* baris percakapan ala APK: avatar 48 + nama bold/cuplikan +
+   kolom kanan (jam, badge unread hijau, pil missed merah) */
+#convs{padding:0 14px;max-height:34vh;overflow-y:auto;flex:none}
+#convs button{display:flex;align-items:center;width:100%;text-align:left;background:transparent;border:none;border-radius:0;padding:10px 12px;color:var(--text);font-weight:400;cursor:pointer}
+#convs .av{flex:none;width:48px;height:48px;border-radius:50%;color:#fff;font-size:20px;display:flex;align-items:center;justify-content:center}
+#convs .mid{flex:1;min-width:0;margin:0 8px 0 12px}
+#convs .nm{display:block;font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#convs .sn{display:block;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+#convs .rt{flex:none;display:flex;flex-direction:column;align-items:flex-end}
+#convs .tm{font-size:12px;color:var(--muted)}
+#convs .tm.un{color:var(--accent)}
+#convs .bdg{margin-top:4px;min-width:20px;height:20px;border-radius:10px;background:var(--accent);color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center;padding:0 6px}
+#convs .mbdg{margin-top:4px;height:20px;display:flex;align-items:center}
+/* --- panel Online --- */
+#tabOnline{overflow-y:auto;flex:1;min-height:0;padding:10px 14px}
+#tabOnline h3{font-size:20px;margin:10px 0 6px}
+#users{padding:0}
+#users button{display:flex;align-items:center;width:100%;text-align:left;background:transparent;border:none;border-radius:0;padding:10px 12px;color:var(--text);font-weight:400;cursor:pointer}
+#users .av{flex:none;width:44px;height:44px;border-radius:50%;color:#fff;font-size:18px;display:flex;align-items:center;justify-content:center;margin-right:12px}
+#users .nm{font-size:16px}
+#bOut{background:transparent;color:var(--muted);border:none;text-align:left;padding:10px 0;font-weight:400}
+/* --- header layar chat (cermin headRow APK) --- */
+#chatHead{display:flex;align-items:center;background:var(--head);padding:8px 10px 8px 6px;flex:none;margin-top:8px}
+#bBack{display:none;background:transparent;border:none;color:var(--text);font-size:22px;padding:4px 10px 4px 8px;cursor:pointer}
+#chatAvatar{flex:none;width:36px;height:36px;border-radius:50%;background:var(--inactive);color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center}
+#chatTitle{flex:1;min-width:0;font-size:17px;font-weight:700;padding-left:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#chatHead .callchip{flex:none;border:none;border-radius:16px;padding:5px 11px;font-size:17px;margin-left:8px;cursor:pointer;line-height:1.2}
+/* tombol Tutup melayang ala tombol akhiri call.html pas panggilan
+   hidup (kelas hide dicabut startMedia/incoming/endCall) */
+#bHang:not(.hide){position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:90;width:64px;height:64px;border-radius:50%;background:var(--danger);color:#fff;font-size:12px;font-weight:700;padding:0}
+/* --- area pesan + bubble ala APK --- */
+#chat{height:38vh;flex:none;overflow-y:auto;background:var(--chatbg);padding:6px 0;margin:0}
+.msg{display:flex;justify-content:flex-start;padding:3px 8px}
+.msg.me{justify-content:flex-end}
+.msg.sys{justify-content:center}
+.bub{background:var(--peer);color:var(--text);padding:8px 12px;border-radius:10px;max-width:78%;font-size:15px;line-height:1.35;box-shadow:0 1px 1px rgba(0,0,0,.15);overflow-wrap:anywhere}
+.me .bub{background:var(--me)}
+.bub .meta{font-size:11px;color:var(--tick);margin-left:6px;white-space:nowrap}
+.bub .edmark{font-size:11px;color:var(--tick);margin-left:8px}
+.metarow .edmark{margin-left:0;margin-right:6px}
+.bub.media{padding:8px 8px 6px}
+.bub .mimg{display:block;width:210px;max-width:62vw;height:auto;border-radius:8px;background:var(--tile)}
+.bub .mvid{display:block;width:250px;max-width:64vw;border-radius:8px;background:#000}
+.bub .mfile{display:block;color:var(--link);text-decoration:none;padding:6px 2px;font-size:15px}
+.bub .cap{margin-top:6px;font-size:14px}
+.bub .metarow{display:block;text-align:right;font-size:11px;color:var(--tick);margin-top:4px}
+.bub .tick{margin-left:4px}
+.bub .tick.rd{color:var(--read)}
+.bub .tick.er{color:var(--errtick)}
+#apkBanner{align-items:center;gap:8px;background:var(--accent);color:#fff;padding:10px 12px;font-size:14px;margin:0 0 10px}
+#apkBanner a{color:#fff;font-weight:700;text-decoration:underline}
+#apkBannerX{background:transparent;border:none;color:#fff;font-size:16px;cursor:pointer;padding:2px 6px;flex:0 0 auto}
+.bub.deleted{font-style:italic;color:var(--muted)}
+.syspill{background:var(--peer);color:var(--err);padding:5px 10px;border-radius:10px;font-size:12.5px}
+/* --- bar input ala APK: 📷 📎 di kiri, pill, tombol kirim bulat --- */
+#inputRow{display:flex;align-items:center;background:var(--head);padding:8px;flex:none}
+#inputRow .attbtn{background:transparent;border:none;font-size:20px;padding:6px 4px;color:var(--text);cursor:pointer;border-radius:0}
+#fMsg{flex:1;background:var(--pill);border:none;border-radius:24px;padding:11px 14px;color:var(--text);font-size:15px;min-width:0}
+#bSend{flex:none;width:48px;height:48px;border-radius:50%;background:var(--accent);color:#fff;font-size:20px;border:none;margin-left:8px;padding:0;cursor:pointer}
+/* --- pratinjau caption layar penuh (cermin layar caption APK) --- */
+#capBox:not(.hide){position:fixed;inset:0;z-index:70;background:var(--panel);display:flex;flex-direction:column;padding:14px}
+#capPrev{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;min-height:0}
+#capPrev img,#capPrev video{border-radius:8px}
+.capinput{padding-top:10px}
+#fCap{width:100%;background:var(--pill);border:none;border-radius:24px;padding:11px 14px;color:var(--text)}
+.caprow{display:flex;gap:8px;padding-top:10px}
+.caprow button{flex:1}
+#bCapSend{background:var(--accent);border:none;border-radius:24px;color:#fff;font-weight:700;padding:11px 22px;cursor:pointer}
+#bCapCancel{background:transparent;border:none;color:var(--muted);padding:11px 18px;cursor:pointer;font-weight:400}
+/* --- overlay panggilan (cermin call.html APK: video penuh,
+   PiP lokal, tombol akhiri melayang) --- */
+#callBox{position:fixed;inset:0;z-index:80;background:linear-gradient(180deg,#1f2c34 0%,#0b141a 70%)}
+#vRemote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+#vLocal{position:absolute;right:14px;bottom:118px;width:104px;height:148px;object-fit:cover;border-radius:14px;background:#222;border:1px solid rgba(255,255,255,.25);box-shadow:0 4px 18px rgba(0,0,0,.55);z-index:3}
+/* --- overlay panggilan masuk (cermin layar incoming APK:
+   gradasi header→latar, nama besar, tombol bulat 72px) --- */
+#incoming:not(.hide){position:fixed;inset:0;z-index:85;background:linear-gradient(180deg,var(--head) 0%,var(--incbg2) 100%);display:flex;flex-wrap:wrap;justify-content:space-evenly;align-content:space-between;padding:90px 24px 60px;text-align:center}
+#incoming span{flex:0 0 100%;font-size:22px;font-weight:700;color:var(--text)}
+#incoming button{width:72px;height:72px;border-radius:50%;font-size:13px;font-weight:700;padding:0}
+#incoming button.red{background:var(--danger)}
+/* --- mode layar chat di HP: daftar disembunyikan, chat penuh --- */
+@media (max-width:820px){
+  html.inchat header{display:none}
+  #appBox.inchat #status2,#appBox.inchat .tabrow,#appBox.inchat .newrow,#appBox.inchat .relayrow,#appBox.inchat .hint,#appBox.inchat #convs{display:none}
+  #appBox.inchat #chatHead{margin-top:0}
+  #appBox.inchat #tabChat{overflow:hidden}
+  #appBox.inchat #chat{flex:1;height:auto;min-height:0}
+  #appBox.inchat #bBack{display:block}
+}
 </style></head><body>
-<header>🐱 d2cat — klien tes web</header>
+<header>🐱 d2cat<span class="sp"></span><button id="bTheme">☀️ Tema</button></header>
 <main>
-<div id="authBox">
+<div id="apkBanner" style="display:none"><span style="flex:1">📱 Ada aplikasi Android-nya — <a href="/download/d2cat.apk">⬇️ Unduh d2cat v0.3.19</a></span><button id="apkBannerX" title="Tutup">✕</button></div>
+<div id="bootBox">
+  <div class="bigtitle">🐱 d2cat</div>
+  <div class="bootspin"></div>
+  <div id="bootStatus">Memulihkan sesi…</div>
+</div>
+<div id="authBox" class="hide">
+  <div class="bigtitle">🐱 d2cat</div>
+  <div class="subtitle">Chat + telpon/video, server Worker</div>
   <div class="row">
     <button id="tabMasuk">Masuk</button>
     <button id="tabDaftar" class="grey">Daftar</button>
   </div>
   <div id="formMasuk">
-    <div class="row"><input id="fId" placeholder="username / email"></div>
+    <div class="row"><input id="fId" placeholder="Username atau email"></div>
     <div class="row"><input id="fPw" type="password" placeholder="password"></div>
     <div class="row"><button id="bLogin">Masuk</button></div>
   </div>
   <div id="formDaftar" class="hide">
+    <div class="row"><input id="fName" placeholder="nama lengkap"></div>
     <div class="row"><input id="fUser" placeholder="username"></div>
     <div class="row"><input id="fEmail" placeholder="email"></div>
     <div class="row"><input id="fPw2" type="password" placeholder="password"></div>
@@ -855,18 +1082,21 @@ video{background:#000;border-radius:10px;width:48%}
 </div>
 <div id="appBox" class="hide">
   <div id="status2"></div>
-  <div class="row">
-    <button id="tabChatBtn">💬 Chat</button>
-    <button id="tabOnlineBtn" class="grey">👥 Online</button>
+  <div class="tabrow">
+    <button id="tabChatBtn">CHAT</button>
+    <button id="tabOnlineBtn" class="grey">ONLINE</button>
   </div>
   <div id="tabChat">
-    <div class="row"><input id="fNew" placeholder="Chat baru: ketik username / @username"><button id="bNew" style="flex:0 0 110px">Mulai Chat</button></div>
-    <div class="row" style="align-items:center;gap:10px"><div id="fRelay" role="switch" aria-checked="false" title="Paksa Relay (TCP)" style="flex:0 0 auto;width:46px;height:26px;border-radius:13px;background:#374248;position:relative;cursor:pointer;transition:background .15s"><div id="fRelayKnob" style="position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:left .15s"></div></div><span style="flex:1">Paksa Relay (TCP) — buat jalur tanpa UDP</span></div>
+    <div class="newrow"><input id="fNew" placeholder="Chat baru: ketik username / @username"><button id="bNew">Mulai</button></div>
+    <div class="relayrow"><div id="fRelay" role="switch" aria-checked="false" title="Paksa Relay (TCP)" style="flex:0 0 auto;width:46px;height:26px;border-radius:13px;background:#374248;position:relative;cursor:pointer;transition:background .15s"><div id="fRelayKnob" style="position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:left .15s"></div></div><span style="flex:1">Paksa Relay (TCP) — buat jalur tanpa UDP</span></div>
+    <div class="hint">Percakapan kamu:</div>
     <div id="convs"></div>
-    <h3 id="chatTitle">Pilih / mulai chat dulu</h3>
-    <div class="row">
-      <button id="bVoice">📞 Panggil</button>
-      <button id="bVideo">🎥 Video</button>
+    <div id="chatHead">
+      <button id="bBack" title="Kembali">←</button>
+      <div id="chatAvatar">?</div>
+      <div id="chatTitle">Pilih / mulai chat dulu</div>
+      <button id="bVoice" class="callchip">📞</button>
+      <button id="bVideo" class="callchip">🎥</button>
       <button id="bHang" class="red hide">Tutup</button>
     </div>
     <div id="callBox" class="hide">
@@ -876,11 +1106,12 @@ video{background:#000;border-radius:10px;width:48%}
     </div>
     <div id="incoming" class="hide"></div>
     <div id="chat"></div>
-    <div id="capBox" class="hide" style="background:#111b21;border-radius:10px;padding:10px;margin:8px 0">
+    <div id="capBox" class="hide">
       <div id="capPrev"></div>
-      <div class="row"><input id="fCap" placeholder="Tulis keterangan..."><button id="bCapSend" style="flex:0 0 90px">Kirim</button><button id="bCapCancel" class="grey" style="flex:0 0 80px">Batal</button></div>
+      <div class="capinput"><input id="fCap" placeholder="Tulis keterangan..."></div>
+      <div class="caprow"><button id="bCapCancel">Batal</button><button id="bCapSend">Kirim ➤</button></div>
     </div>
-    <div class="row"><button id="bFoto" style="flex:0 0 54px">📷</button><button id="bAttach" style="flex:0 0 54px">📎</button><input id="fMsg" placeholder="Ketik pesan..."><button id="bSend" style="flex:0 0 90px">Kirim</button></div>
+    <div id="inputRow"><button id="bFoto" class="attbtn">📷</button><button id="bAttach" class="attbtn">📎</button><input id="fMsg" placeholder="Ketik pesan..."><button id="bSend" title="Kirim">➤</button></div>
     <input type="file" id="fFoto" accept="image/*,video/*" class="hide">
     <input type="file" id="fFile" class="hide">
   </div>
@@ -892,7 +1123,7 @@ video{background:#000;border-radius:10px;width:48%}
     <div class="row"><button id="bOut" class="grey">Logout</button></div>
   </div>
 </div>
-<div id="msgMenu" class="hide" style="position:fixed;left:0;right:0;bottom:0;background:#1f2c34;padding:10px;z-index:50;border-top:1px solid #2a3942;max-width:760px;margin:0 auto">
+<div id="msgMenu" class="hide" style="position:fixed;left:0;right:0;bottom:0;background:var(--head);padding:10px;z-index:50;border-top:1px solid var(--border);max-width:760px;margin:0 auto">
   <div class="row"><button id="mCopy" class="grey">📋 Salin</button></div>
   <div class="row"><button id="mEdit" class="grey">✏️ Edit</button></div>
   <div class="row"><button id="mDel" class="red">🗑️ Hapus</button></div>
@@ -900,8 +1131,31 @@ video{background:#000;border-radius:10px;width:48%}
 </div>
 </main>
 <script>
+// v0.3.14: TEMA terang/gelap — pilihan tersimpan di localStorage
+// "d2cat-theme" ("light"/"dark"), diterapkan sebagai kelas
+// "light" di <html>; paletnya hidup di CSS variables <style>.
+// Default = gelap (tampilan lama). Cermin saklar tema di APK.
+function themeLightWeb(){ try{ return localStorage.getItem("d2cat-theme")==="light"; }catch(e){ return false; } }
+function applyThemeWeb(){
+  var light=themeLightWeb();
+  try{
+    var de=document.documentElement;
+    if(de&&de.classList)de.classList.toggle("light",light);
+  }catch(e){}
+  var b=document.getElementById("bTheme");
+  if(b)b.textContent=light?"🌙 Tema":"☀️ Tema";
+}
+applyThemeWeb();
 var ws=null, me=null, peer=null, pc=null, localStream=null, pendingIce=[], pendingMode=null, pendingNew=null;
+// v0.3.18: true selama boot memulihkan sesi dari token tersimpan —
+// auth-error dalam keadaan ini berarti tokennya ditolak: akhiri
+// layar boot, jatuhkan ke form login.
+var booting=false;
 var convs={};
+// v0.3.19: nama tampilan per username (dari payload "names" di
+// frame users, auth-ok, dan user-exists-result). Yang tidak ada di
+// peta ini tampil sebagai "@username", persis perilaku lama.
+var namesWeb={};
 // v0.3.4: iceServers diambil dari /api/turn (STUN + TURN udp/tcp/
 // turns-TLS dari Cloudflare, kredensial berumur pendek di-mint
 // server). Gagal ambil → jatuh ke STUN Google saja, panggilan tetap
@@ -937,7 +1191,7 @@ function ensureIce(){
   return icePromise;
 }
 var $=function(id){return document.getElementById(id)};
-function setStatus(t){$("status").textContent=t;$("status2").textContent=t}
+function setStatus(t){$("status").textContent=t;$("status2").textContent=t;$("bootStatus").textContent=t}
 function wsUrl(){return (location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws"}
 function send(o){if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))}
 // Normalisasi di klien juga (pertahanan lapis dua): "@Ddfathu2",
@@ -968,6 +1222,29 @@ function addToConv(u,entry){
   saveConvs(); renderConvs();
   if(u===peer)renderChat();
 }
+// v0.3.18: warna avatar = palet APK (MainActivity.avatarColor):
+// hashCode Java dari nama → 1 dari 8 warna, biar lingkaran orang
+// yang sama warnanya sama di web dan di aplikasi.
+var AVATAR_COLORS_WEB=["#00a884","#0284c7","#9333ea","#db2777","#ea580c","#4169e1","#1091b2","#be185d"];
+function avatarColorWeb(name){
+  var h=0; name=String(name||"?");
+  for(var i=0;i<name.length;i++){ h=(h*31+name.charCodeAt(i))|0; }
+  return AVATAR_COLORS_WEB[(h&0x7fffffff)%AVATAR_COLORS_WEB.length];
+}
+function avatarEl(name){
+  var av=document.createElement("span"); av.className="av";
+  av.textContent=(String(name||"?").charAt(0)||"?").toUpperCase();
+  av.style.background=avatarColorWeb(name);
+  return av;
+}
+// v0.3.18: label teks gabungan sebuah baris tombol tetap bisa
+// dibaca sebagai textContent tombolnya (persis komposisi lama),
+// sementara struktur visualnya hidup di elemen anak — di browser
+// asli, memasang textContent sesudah anak ada akan menghapus
+// anak-anak itu, jadi label dipasang sebagai properti bayangan.
+function pinLabel(el,label){
+  try{ Object.defineProperty(el,"textContent",{value:label,writable:true,configurable:true}); }catch(e){}
+}
 function renderConvs(){
   var box=$("convs"); box.innerHTML="";
   var names=Object.keys(convs).filter(function(u){return convs[u].msgs.length>0;});
@@ -984,17 +1261,34 @@ function renderConvs(){
       :(last.kind==="calllog"?("📞 "+callLogLabel(last))
       :(last.media?(mediaLabel(last.media)+(last.b?" "+last.b:"")):last.b));
     var label="@"+u+(c.unread?" ("+c.unread+" baru)":"")+" — "+((last.me&&last.kind!=="calllog")?"Kamu: ":"")+snip;
-    b.textContent=label;
+    // v0.3.18: baris ala APK — avatar lingkaran + kolom nama/
+    // cuplikan + kolom kanan (jam, badge unread, pil missed).
+    b.appendChild(avatarEl(u));
+    var mid=document.createElement("span"); mid.className="mid";
+    var nm=document.createElement("span"); nm.className="nm"; nm.textContent=namesWeb[u]||("@"+u);
+    var sn=document.createElement("span"); sn.className="sn"; sn.textContent=(namesWeb[u]?("@"+u+" • "):"")+((last.me&&last.kind!=="calllog")?"Kamu: ":"")+snip;
+    mid.appendChild(nm); mid.appendChild(sn);
+    b.appendChild(mid);
+    var rt=document.createElement("span"); rt.className="rt";
+    var tm=document.createElement("span"); tm.className="tm"+(c.unread?" un":""); tm.textContent=fmtTimeWeb(last.ts);
+    rt.appendChild(tm);
+    if(c.unread>0){
+      var bd=document.createElement("span"); bd.className="bdg"; bd.textContent=String(c.unread);
+      rt.appendChild(bd);
+    }
     // v0.3.9: badge panggilan tak terjawab — pil merah 📞+hitung,
     // siklus hidupnya sama seperti unread: naik pas catatan missed
     // masuk, bersih pas percakapan dibuka (openConv).
     if(c.missed>0){
       var mb=document.createElement("span");
+      mb.className="mbdg";
       mb.textContent="📞 "+c.missed;
       mb.style.background="#e01e26"; mb.style.color="#fff"; mb.style.borderRadius="10px";
       mb.style.padding="0 7px"; mb.style.fontSize="12px"; mb.style.marginLeft="6px";
-      b.appendChild(mb);
+      rt.appendChild(mb);
     }
+    b.appendChild(rt);
+    pinLabel(b,label);
     b.onclick=function(){ openConv(u); };
     box.appendChild(b);
   });
@@ -1039,63 +1333,93 @@ function resolveMediaUrl(en,el){
     })
     .catch(function(){ delete mediaResolving[id]; mediaMintFailed[id]=true; });
 }
+// v0.3.19: centang status pesan SENDIRI di web — cermin persis
+// status APK, digerakkan chat-ack/chat-read dari server (bukan
+// tebakan UI): 0 = 🕐 belum ada ack, 1 = ✓ server mengantrekan,
+// 2 = ✓✓ tertulis ke socket peer yang hidup, 3 = ⚠️ gagal,
+// 4 = ✓✓ BIRU peer sudah membuka percakapan. Entri riwayat lama
+// tanpa st tidak digambar centangnya (jam saja) — jujur mengikuti
+// data yang tersedia, tidak mengarang status.
+function tickEl(st){
+  var t=document.createElement("span");
+  t.className="tick"+(st===4?" rd":st===3?" er":"");
+  t.textContent=st===0?"🕐":st===1?"✓":st===3?"⚠️":"✓✓";
+  return t;
+}
+function ownTick(en){ return (en.me&&typeof en.st==="number")?tickEl(en.st):null; }
 function renderChat(){
   var box=$("chat"); box.innerHTML="";
   if(!peer)return;
   ensureConv(peer).msgs.forEach(function(en){
     var d=document.createElement("div"); d.className="msg"+(en.me?" me":"");
+    d.msgId=en.id||"";
     // v0.3.7: pesan yang sudah dihapus (oleh pengirim, buat semua
     // orang) tampil sebagai placeholder WA — bukan bubble kosong,
     // bukan media. Menu tekan-lama tidak dipasang di placeholder.
+    // v0.3.18: placeholder kini bubble miring redup ala APK
+    // (kelas CSS .bub.deleted, bukan style inline lagi).
     if(en.deleted){
-      var ds=document.createElement("span"); ds.textContent=en.me?"🚫 Kamu menghapus pesan ini":"🚫 Pesan ini telah dihapus";
-      ds.style.fontStyle="italic"; ds.style.color="#8696a0";
+      var ds=document.createElement("span"); ds.className="bub deleted";
+      ds.textContent=en.me?"🚫 Kamu menghapus pesan ini":"🚫 Pesan ini telah dihapus";
       d.appendChild(ds); box.appendChild(d); return;
     }
     // v0.3.9: entri catatan panggilan = bubble SISTEM di tengah:
     // ikon telepon merah + label + jam. Bukan pesan chat — tidak
     // ada menu tekan-lama / centang / edit / hapus di sini.
+    // v0.3.18: pil sistem ala APK (kelas .syspill, latar bubble
+    // peer + teks merah muda, di tengah lewat .msg.sys).
     if(en.kind==="calllog"){
-      d.style.textAlign="center";
-      var sp=document.createElement("span");
+      d.className="msg sys";
+      var sp=document.createElement("span"); sp.className="syspill";
       sp.textContent="📞 "+callLogLabel(en)+" • "+fmtTimeWeb(en.ts);
-      sp.style.color="#ff7b72"; sp.style.background="#1f2c34";
-      sp.style.padding="5px 10px"; sp.style.borderRadius="10px"; sp.style.fontSize="13px";
       d.appendChild(sp); box.appendChild(d); return;
     }
+    // v0.3.18: isi pesan kini tinggal di dalam .bub (bubble ala
+    // APK): teks + ekor meta (diedit + jam) menempel di ujung isi,
+    // persis rentang ekor bubble APK. Awalan "@pengirim: " di
+    // bubble peer dibuang — chat 1:1 ala APK tidak menampilkannya.
+    var bub=document.createElement("span"); bub.className="bub";
     if(en.media&&en.media.id){
       // v0.3.5/v0.3.6: bubble media — URL-nya bertanda tangan dari
       // server (tag <img>/<video> tidak bisa pasang header auth).
+      bub.className="bub media";
       var m=en.media;
       if(m.url){
         if(m.kind==="image"){
-          var im=document.createElement("img"); im.src=m.url; im.style.maxWidth="220px"; im.style.borderRadius="8px";
+          var im=document.createElement("img"); im.className="mimg"; im.src=m.url;
           im.onerror=function(){ if(!im._retried){ im._retried=true; resolveMediaUrl(en,im); } };
-          d.appendChild(im);
+          bub.appendChild(im);
         } else if(m.kind==="video"){
-          var vd=document.createElement("video"); vd.src=m.url; vd.controls=true; vd.style.maxWidth="240px"; vd.style.borderRadius="8px";
+          var vd=document.createElement("video"); vd.className="mvid"; vd.src=m.url; vd.controls=true;
           vd.onerror=function(){ if(!vd._retried){ vd._retried=true; resolveMediaUrl(en,vd); } };
-          d.appendChild(vd);
+          bub.appendChild(vd);
         } else {
-          var a=document.createElement("a"); a.href=m.url; a.textContent=mediaLabel(m)+" ("+fmtSize(m.size)+")"; a.style.color="#7fd4ff";
-          d.appendChild(a);
+          var a=document.createElement("a"); a.className="mfile"; a.href=m.url; a.textContent=mediaLabel(m)+" ("+fmtSize(m.size)+")";
+          bub.appendChild(a);
         }
       } else {
         var tile=document.createElement("span"); tile.textContent=mediaLabel(m)+" ("+fmtSize(m.size)+")";
-        d.appendChild(tile);
+        bub.appendChild(tile);
         if(!mediaMintFailed[m.id]) resolveMediaUrl(en);
       }
-      if(en.b){ var cap=document.createElement("div"); cap.textContent=en.b; cap.style.marginTop="4px"; d.appendChild(cap); }
+      if(en.b){ var cap=document.createElement("div"); cap.className="cap"; cap.textContent=en.b; bub.appendChild(cap); }
+      var mt=document.createElement("div"); mt.className="metarow";
+      if(en.edited){ var edm=document.createElement("span"); edm.className="edmark"; edm.textContent="diedit"; mt.appendChild(edm); }
+      var mtm=document.createElement("span"); mtm.textContent=fmtTimeWeb(en.ts); mt.appendChild(mtm);
+      var tkm=ownTick(en); if(tkm)mt.appendChild(tkm);
+      bub.appendChild(mt);
     } else {
-      var s=document.createElement("span"); s.textContent=(en.me?"":("@"+en.f+": "))+en.b;
-      d.appendChild(s);
+      var s=document.createElement("span"); s.textContent=en.b;
+      bub.appendChild(s);
+      // v0.3.7: penanda "diedit" — kini span sendiri di ekor
+      // bubble (pola rentang ekor APK: diedit dulu, baru jam).
+      if(en.edited){ var ed=document.createElement("span"); ed.className="edmark"; ed.textContent="diedit"; bub.appendChild(ed); }
+      var meta=document.createElement("span"); meta.className="meta";
+      meta.textContent=fmtTimeWeb(en.ts);
+      bub.appendChild(meta);
+      var tkt=ownTick(en); if(tkt)bub.appendChild(tkt);
     }
-    // v0.3.7: penanda "diedit" kecil di bawah isi bubble.
-    if(en.edited){
-      var ed=document.createElement("div"); ed.textContent="diedit";
-      ed.style.color="#8696a0"; ed.style.fontSize="11px"; ed.style.marginTop="2px";
-      d.appendChild(ed);
-    }
+    d.appendChild(bub);
     // v0.3.7: menu aksi pesan — klik kanan (contextmenu) ATAU
     // tekan-lama (sentuh ~550ms) membuka menu Salin/Edit/Hapus.
     var lpTimer=null;
@@ -1168,8 +1492,20 @@ function doMsgEdit(){
 }
 function openConv(u){
   peer=u; ensureConv(u); convs[u].unread=0; convs[u].missed=0; saveConvs();
-  $("chatTitle").textContent="Chat sama @"+u;
+  // v0.3.18: header chat ala APK — avatar + "@nama" tebal (dulu
+  // "Chat sama @nama"), plus kelas inchat: di viewport HP halaman
+  // beralih ke layar chat penuh (CSS yang menyembunyikan daftar;
+  // murni presentasi, state chat/panggilan tidak berubah).
+  $("chatTitle").textContent=namesWeb[u]||("@"+u);
+  var av=$("chatAvatar");
+  if(av){ av.textContent=(u.charAt(0)||"?").toUpperCase(); av.style.background=avatarColorWeb(u); }
+  try{ document.documentElement.classList.add("inchat"); }catch(e){}
+  var ab=$("appBox"); if(ab&&ab.classList)ab.classList.add("inchat");
   showTab(true); renderConvs(); renderChat();
+  // v0.3.19: cermin APK openChat — kabari pengirim bahwa percakapan
+  // ini dibuka, biar centang pesan-pesannya jadi biru (server
+  // me-relay frame chat-read; pengirim yang mengolahnya).
+  send({type:"chat-read",to:u});
 }
 // Sambung ulang OTOMATIS pakai token sesi. Dulu onclose cuma nulis
 // "Koneksi putus." — halaman yang soketnya dipangkas server pas tab
@@ -1199,7 +1535,10 @@ function onMsg(m){
   if(m.type==="auth-ok"){
     reconnectMs=1000;
     me=m.username; if(m.token)localStorage.setItem("d2cat-token",m.token);
+    if(m.name)namesWeb[me]=m.name;
     localStorage.setItem("d2cat-user",me);
+    booting=false;
+    $("bootBox").classList.add("hide");
     $("authBox").classList.add("hide"); $("appBox").classList.remove("hide");
     setStatus("Login sebagai @"+me);
     loadConvs(); showTab(true); renderConvs(); renderChat();
@@ -1210,10 +1549,22 @@ function onMsg(m){
       try{ var np=Notification.requestPermission(); if(np&&np.catch)np.catch(function(){}); }catch(e){}
     }
   }
-  if(m.type==="auth-error"||m.type==="error"||m.type==="notice"){ setStatus("⚠️ "+(m.error||"")); }
-  if(m.type==="users") renderUsers(m.list);
+  if(m.type==="auth-error"){
+    setStatus("⚠️ "+(m.error||""));
+    // v0.3.18: token tersimpan DITOLAK pas boot → layar boot
+    // berakhir ke form login (bukan menggantung di spinner).
+    if(booting){ booting=false; $("bootBox").classList.add("hide"); $("authBox").classList.remove("hide"); }
+  }
+  if(m.type==="error"||m.type==="notice"){ setStatus("⚠️ "+(m.error||"")); }
+  if(m.type==="users"){
+    if(m.names){ var nch=false; for(var nk in m.names){ if(namesWeb[nk]!==m.names[nk]){ namesWeb[nk]=m.names[nk]; nch=true; } } if(nch&&peer&&namesWeb[peer])$("chatTitle").textContent=namesWeb[peer]; }
+    renderUsers(m.list);
+    renderConvs();
+  }
+  if(m.type==="profile"){ if(me){ if(m.name)namesWeb[me]=m.name; else delete namesWeb[me]; } renderConvs(); }
   if(m.type==="user-exists-result"){
     var want=pendingNew; pendingNew=null;
+    if(m.name&&m.username)namesWeb[m.username]=m.name;
     if(!m.exists){ alert("Nama @"+(m.to||want||"")+" belum terdaftar"); }
     else { openConv(m.username||m.to||want); }
   }
@@ -1227,6 +1578,35 @@ function onMsg(m){
   }
   if(m.type==="ringing"){ setStatus("Berdering…"); }
   if(m.type==="chat"){ maybeAlertChatWeb(m); addToConv(m.from,{f:m.from,b:m.body,me:false,ts:m.ts||Date.now(),media:m.media||null,id:m.id||null}); }
+  if(m.type==="chat-ack"){
+    // v0.3.19: tanda terima server buat pesan keluar web (dulu frame
+    // ini diabaikan total, makanya web tidak pernah bisa menggambar
+    // centang). Cermin persis APK: cocokkan by id di antara pesan
+    // 🕐 (st===0) — yang terakhir cocok; id tidak ketemu → 🕐 tertua
+    // buat peer itu (ack datang berurutan per socket).
+    var ca=convs[m.to];
+    if(ca){
+      var tm=null;
+      for(var ai=ca.msgs.length-1;ai>=0;ai--){ var ae=ca.msgs[ai]; if(ae.me&&ae.st===0&&m.id&&ae.id===m.id){ tm=ae; break; } }
+      if(!tm){ for(var aj=0;aj<ca.msgs.length;aj++){ var af=ca.msgs[aj]; if(af.me&&af.st===0){ tm=af; break; } } }
+      if(tm){
+        if(m.status==="delivered")tm.st=2;
+        else if(m.status==="queued")tm.st=1;
+        else if(m.status==="error")tm.st=3;
+        saveConvs(); if(peer===m.to)renderChat();
+      }
+    }
+  }
+  if(m.type==="chat-read"){
+    // v0.3.19: peer membuka percakapan → semua pesan saya ke dia
+    // yang sudah sampai (✓/✓✓) jadi ✓✓ BIRU. Cermin persis APK.
+    var cr=convs[m.from];
+    if(cr){
+      var chg=false;
+      cr.msgs.forEach(function(re){ if(re.me&&(re.st===1||re.st===2)){ re.st=4; chg=true; } });
+      if(chg){ saveConvs(); if(peer===m.from)renderChat(); }
+    }
+  }
   if(m.type==="call-log"){
     // v0.3.9: catatan panggilan dari Hub — disimpan sebagai entri
     // ber-kind "calllog" di percakapan pihak seberang (persisten,
@@ -1274,7 +1654,12 @@ function renderUsers(list){
   var box=$("users"); box.innerHTML="";
   list.forEach(function(u){
     if(u===me)return;
-    var b=document.createElement("button"); b.textContent="@"+u;
+    // v0.3.18: baris ala APK — avatar lingkaran 44 + nama.
+    var b=document.createElement("button");
+    b.appendChild(avatarEl(u));
+    var nm=document.createElement("span"); nm.className="nm"; nm.textContent=namesWeb[u]?(namesWeb[u]+" (@"+u+")"):("@"+u);
+    b.appendChild(nm);
+    pinLabel(b,"@"+u);
     b.onclick=function(){ openConv(u); };
     box.appendChild(b);
   });
@@ -1287,7 +1672,7 @@ function authTab(daftar){
 }
 $("tabMasuk").onclick=function(){ authTab(false); };
 $("tabDaftar").onclick=function(){ authTab(true); };
-$("bReg").onclick=function(){ connect(function(){ send({type:"register",username:$("fUser").value,email:$("fEmail").value,password:$("fPw2").value}); }); };
+$("bReg").onclick=function(){ connect(function(){ send({type:"register",username:$("fUser").value,email:$("fEmail").value,password:$("fPw2").value,name:$("fName").value}); }); };
 $("bLogin").onclick=function(){ connect(function(){ send({type:"login",id:$("fId").value,password:$("fPw").value}); }); };
 $("bOut").onclick=function(){ localStorage.removeItem("d2cat-token"); location.reload(); };
 $("tabChatBtn").onclick=function(){ showTab(true); };
@@ -1305,7 +1690,7 @@ function newMsgId(){ return "w"+Date.now().toString(36)+"-"+(++msgSeq); }
 $("bSend").onclick=function(){
   var v=$("fMsg").value; if(!v||!peer)return;
   var mid=newMsgId();
-  send({type:"chat",to:peer,body:v,id:mid}); addToConv(peer,{f:me,b:v,me:true,ts:Date.now(),id:mid}); $("fMsg").value="";
+  send({type:"chat",to:peer,body:v,id:mid}); addToConv(peer,{f:me,b:v,me:true,ts:Date.now(),id:mid,st:0}); $("fMsg").value="";
 };
 // v0.3.5: kirim lampiran (foto/video/file apa pun) — file di-upload
 // DULUAN ke KV lewat /api/upload, baru frame chat dikirim membawa
@@ -1333,7 +1718,7 @@ async function sendFile(file,caption){
     // v0.3.7: frame + entry membawa id (kunci hapus/edit).
     var mid=newMsgId();
     send({type:"chat",to:peer,body:caption,id:mid,media:{id:d.id,kind:d.kind,mime:d.mime,size:d.size,name:file.name||""}});
-    addToConv(peer,{f:me,b:caption,me:true,ts:Date.now(),media:media,id:mid});
+    addToConv(peer,{f:me,b:caption,me:true,ts:Date.now(),media:media,id:mid,st:0});
     setStatus("Terkirim: "+(file.name||"file"));
   }catch(e){ alert("Upload gagal: "+e.message); setStatus("Upload gagal"); }
 }
@@ -1349,7 +1734,9 @@ function showCapPreview(file){
     var k=kindOf(file), el;
     if(k==="image"){ el=document.createElement("img"); }
     else { el=document.createElement("video"); el.controls=true; }
-    el.src=capObjUrl; el.style.maxWidth="220px"; el.style.borderRadius="8px";
+    // v0.3.18: pratinjau caption sekarang layar penuh ala APK —
+    // media boleh memenuhi area pratinjau (dulu mungil 220px).
+    el.src=capObjUrl; el.style.maxWidth="100%"; el.style.maxHeight="100%"; el.style.borderRadius="8px";
     prev.appendChild(el);
   }catch(e){
     var t=document.createElement("div"); t.textContent=mediaLabel({kind:kindOf(file),name:file.name})+" — "+(file.name||"");
@@ -1384,7 +1771,7 @@ if($("fRelay")){
     var on=relayOn(), sw=$("fRelay"), kb=$("fRelayKnob");
     if(!sw)return;
     try{ sw.setAttribute("aria-checked",on?"true":"false"); }catch(e){}
-    sw.style.background=on?"#00a884":"#374248";
+    sw.style.background=on?"#00a884":(themeLightWeb()?"#b6bfc4":"#374248");
     if(kb)kb.style.left=on?"23px":"3px";
   };
   paintRelay();
@@ -1473,7 +1860,7 @@ function logPair(){
 // menyisakan bukti apa pun.
 var candNWeb=0, candKindsWeb={}, checkDumpWeb=false;
 function candInfoWeb(c){
-  var parts=String((c&&c.candidate)||"").split(/\s+/);
+  var parts=String((c&&c.candidate)||"").split(/\\s+/);
   var typ="?", ti=parts.indexOf("typ");
   if(ti>=0&&parts[ti+1])typ=parts[ti+1];
   return {typ:typ,proto:(parts[2]||"?").toLowerCase(),addr:parts[4]||"?",port:parts[5]||"?"};
@@ -1574,8 +1961,10 @@ function mediaStatsTickWeb(){
 }
 function startMediaStatsWeb(){ if(!mediaIntWeb)mediaIntWeb=setInterval(mediaStatsTickWeb,5000); }
 function stopMediaStatsWeb(){ if(mediaIntWeb){ clearInterval(mediaIntWeb); mediaIntWeb=null; } }
-function newPc(){
-  var usedCfg=pcCfg();
+function newPc(forceCfg){
+  // v0.3.14: forceCfg = konfigurasi FAILOVER TCP (pc dibangun
+  // ulang dengan himpunan TCP-relay) — pemanggil biasa tanpa arg.
+  var usedCfg=forceCfg||pcCfg();
   pcRelayModeWeb=usedCfg.iceTransportPolicy==="relay";
   pc=new RTCPeerConnection(usedCfg); pendingIce=[]; restartN=0;
   candNWeb=0; candKindsWeb={}; checkDumpWeb=false;
@@ -1642,24 +2031,98 @@ function newPc(){
             logPairStatesWeb("checking>10s");
           }
         },10000);
-        setTimeout(function(){
-          if(pc===pcRef&&pc.connectionState==="connecting"){
-            console.log("[d2cat] ICE belum nyambung "+earlySecW+" dtk sesudah connecting — ICE RESTART DINI ("+(pcRelayModeWeb?"relay":"langsung")+", ambang "+earlySecW+" dtk)");
-            iceRestart(pcRelayModeWeb?"checking>4s-dini":"checking>8s-dini");
-          }
-        },earlyMsW);
+        // v0.3.16: pasangan PC failover — restart dini cuma
+        // digerakkan penelpon (penerima menembak juga = glare).
+        if(!(pcFailoverBornWeb&&callRoleWeb!=="caller")){
+          setTimeout(function(){
+            if(pc===pcRef&&pc.connectionState==="connecting"){
+              console.log("[d2cat] ICE belum nyambung "+earlySecW+" dtk sesudah connecting — ICE RESTART DINI ("+(pcRelayModeWeb?"relay":"langsung")+", ambang "+earlySecW+" dtk)");
+              iceRestart(pcRelayModeWeb?"checking>4s-dini":"checking>8s-dini");
+            }
+          },earlyMsW);
+        } else {
+          console.log("[d2cat] restart dini penerima DITEKAN di PC failover — penelpon yang menggerakkan restart pasangan ini");
+        }
+        // v0.3.16: TIMER FAILOVER 4 DTK v0.3.14 DICABUT (regresi:
+        // membunuh negosiasi sehat yang masih berjalan di detik
+        // ke-4). Pengganti: cabang "failed" (percobaan terbukti
+        // mati → TCP) + tali panjang 12 dtk di sini. Mode relay
+        // tidak memakai keduanya, persis v0.3.13.
+        if(callRoleWeb==="caller"&&!relayOn()&&!failoverDoneWeb){
+          setTimeout(function(){
+            if(pc===pcRef&&pc.connectionState==="connecting"){
+              console.log("[d2cat] jalur awal masih macet 12 dtk sesudah connecting — FAILOVER ke TCP");
+              startFailoverTcpWeb();
+            }
+          },12000);
+        }
       }
     } else if(st==="disconnected"){
       if(!discTimer) discTimer=setTimeout(function(){ discTimer=null; iceRestart("disconnected"); },5000);
     } else if(st==="failed"){
       if(discTimer){ clearTimeout(discTimer); discTimer=null; }
       logPairStatesWeb("failed");
-      iceRestart("failed");
+      // v0.3.16: mode langsung + PC terbukti mati → percobaan
+      // ke-2 (TCP) menggantikan restart #1 (cermin call.html).
+      if(!relayOn()&&!failoverDoneWeb&&tcpCfgWeb()) startFailoverTcpWeb();
+      else iceRestart("failed");
     }
   };
 }
+// v0.3.14: FAILOVER TCP (cermin call.html APK) — mode langsung:
+// percobaan pertama gagal → PC dibangun ULANG dengan TURN
+// tcp/tls saja + policy relay (himpunan yang sama dengan mode
+// Paksa Relay ketat). Penerima konvergen lewat offer failoverTcp
+// di renegotiate(). Daftar TCP kosong → menyerah jujur ke ICE
+// restart biasa.
+// v0.3.16: pemicu BUKAN lagi timer 4 dtk (regresi v0.3.14 —
+// membunuh negosiasi sehat di tengah jalan): sekarang cabang
+// "failed" (percobaan terbukti mati) + tali panjang 12 dtk,
+// ditambah penanganan glare perfect-negotiation. Cermin penuh
+// call.html — baca komentar v0.3.16 di sana.
+var failoverDoneWeb=false, callRoleWeb="";
+// v0.3.16: PC lahir dari bangun-ulang failover — restart dini
+// pasangan ini digerakkan penelpon saja (cermin call.html).
+var pcFailoverBornWeb=false;
+function tcpCfgWeb(){
+  var f=strictTcpFilter(iceCfg.iceServers);
+  return f.hasTurn?{iceServers:f.list,iceTransportPolicy:"relay"}:null;
+}
+function rebuildPcTcpWeb(why){
+  if(failoverDoneWeb||relayOn())return false;
+  var c=tcpCfgWeb();
+  if(!c){ console.log("[d2cat] FAILOVER TCP tidak tersedia (daftar TURN TCP kosong)"); return false; }
+  failoverDoneWeb=true;
+  console.log("[d2cat] FAILOVER TCP ("+why+"): PC dibangun ULANG — kandidat TCP-relay saja + iceTransportPolicy=relay");
+  setStatus("Jalur cepat gagal — beralih ke TCP…");
+  if(discTimer){ clearTimeout(discTimer); discTimer=null; }
+  var old=pc; pc=null;
+  if(old){
+    try{ old.onicecandidate=null; old.oniceconnectionstatechange=null; old.onconnectionstatechange=null; old.ontrack=null; old.onicecandidateerror=null; }catch(e){}
+    try{ old.close(); }catch(e){}
+  }
+  pendingIce=[];
+  newPc(c);
+  pcFailoverBornWeb=true;
+  if(localStream)localStream.getTracks().forEach(function(t){ pc.addTrack(t,localStream); });
+  return true;
+}
+function startFailoverTcpWeb(){
+  if(!rebuildPcTcpWeb("jalur-awal>4s")){ iceRestart("failover-tanpa-tcp"); return; }
+  pc.createOffer()
+  .then(function(o){ return pc.setLocalDescription(o); })
+  .then(function(){ send({type:"call-offer",to:peer,payload:{sdp:pc.localDescription.toJSON(),mode:pendingMode,restart:true,failoverTcp:true}}); console.log("[d2cat] OFFER (failover TCP) TERKIRIM ke @"+peer+" — peer ikut pindah ke TCP"); })
+  .catch(function(){});
+}
 function iceRestart(why){
   if(!pc||!peer)return;
+  // v0.3.16: jangan menumpuk offer di atas offer sendiri yang
+  // belum dijawab (have-local-offer) — lewati ronde ini tanpa
+  // membakar jatah restart (cermin call.html).
+  if(pc.signalingState&&pc.signalingState==="have-local-offer"){
+    console.log("[d2cat] ICE RESTART ("+why+") dilewati: offer sendiri masih di udara (have-local-offer)");
+    return;
+  }
   if(restartN>=3){ setStatus("Media gagal total — panggilan berakhir"); endCall(false); return; }
   restartN++;
   setStatus("Media tersendat — menyambung ulang ("+restartN+"/3)…");
@@ -1670,11 +2133,41 @@ function iceRestart(why){
 }
 function renegotiate(from,payload){
   if(!pc||!payload||!payload.sdp)return;
-  pc.setRemoteDescription(new RTCSessionDescription(payload.sdp))
-  .then(function(){ flushIce(); return pc.createAnswer(); })
-  .then(function(a){ return pc.setLocalDescription(a); })
-  .then(function(){ send({type:"call-answer",to:from,payload:{sdp:pc.localDescription.toJSON()}}); setStatus("Media menyambung ulang…"); })
-  .catch(function(){});
+  // v0.3.16: GLARE — offer peer tiba selagi offer sendiri masih
+  // di udara. Perfect-negotiation: penelpon mengabaikan offer
+  // peer (offer sendiri menang); penerima rollback offer
+  // sendiri lalu memproses offer peer. Tanpa ini
+  // setRemoteDescription melempar dan offer peer hilang —
+  // panggilan membusuk di "connecting" (cermin call.html).
+  if(pc.signalingState&&pc.signalingState==="have-local-offer"&&callRoleWeb==="caller"){
+    console.log("[d2cat] offer dari peer DIABAIKAN: offer sendiri masih di udara (glare — penelpon menang)");
+    return;
+  }
+  var prepGlareW=Promise.resolve();
+  if(pc.signalingState&&pc.signalingState==="have-local-offer"){
+    console.log("[d2cat] offer dari peer selagi offer sendiri di udara (glare) — rollback offer sendiri (penerima sopan)");
+    prepGlareW=pc.setLocalDescription({type:"rollback"}).catch(function(){});
+  }
+  prepGlareW.then(function(){
+    if(!pc)return;
+    // v0.3.14: offer FAILOVER TCP dari penelpon → bangun ulang PC
+    // ke himpunan TCP-relay dulu, BARU jawab dari PC baru — dua
+    // sisi konvergen ke jalur TCP (cermin call.html). Sudah
+    // connected di sini → rebuild menolak, renegosiasi biasa.
+    if(payload.failoverTcp&&pc.connectionState!=="connected"&&rebuildPcTcpWeb("perintah-peer")){
+      pc.setRemoteDescription(new RTCSessionDescription(payload.sdp))
+      .then(function(){ flushIce(); return pc.createAnswer(); })
+      .then(function(a){ return pc.setLocalDescription(a); })
+      .then(function(){ send({type:"call-answer",to:from,payload:{sdp:pc.localDescription.toJSON()}}); console.log("[d2cat] ANSWER (failover TCP) TERKIRIM ke @"+from); })
+      .catch(function(){});
+      return;
+    }
+    pc.setRemoteDescription(new RTCSessionDescription(payload.sdp))
+    .then(function(){ flushIce(); return pc.createAnswer(); })
+    .then(function(a){ return pc.setLocalDescription(a); })
+    .then(function(){ send({type:"call-answer",to:from,payload:{sdp:pc.localDescription.toJSON()}}); setStatus("Media menyambung ulang…"); })
+    .catch(function(){});
+  });
 }
 function getMedia(video){
   return navigator.mediaDevices.getUserMedia({audio:true,video:video?{facingMode:"user"}:false})
@@ -1801,6 +2294,7 @@ function startCall(video){
   send({type:"call-start",to:target,mode:pendingMode});
 }
 function startMedia(){
+  callRoleWeb="caller"; failoverDoneWeb=false; pcFailoverBornWeb=false;
   var video=pendingMode==="video";
   ensureIce().then(function(){
     newPc();
@@ -1824,6 +2318,7 @@ function incoming(from,payload){
   ok.onclick=function(){
     ringtoneStopWeb();
     box.classList.add("hide");
+    callRoleWeb="answerer"; failoverDoneWeb=false; pcFailoverBornWeb=false;
     ensureIce().then(function(){
       newPc();
       return pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
@@ -1852,6 +2347,7 @@ function onIce(payload){
 }
 function flushIce(){ pendingIce.forEach(function(c){ pc.addIceCandidate(c).catch(function(){}); }); pendingIce=[]; }
 function endCall(notify){
+  callRoleWeb=""; failoverDoneWeb=false; pcFailoverBornWeb=false;
   if(notify)console.log("[d2cat] user menekan Tutup — panggilan diakhiri dari sisi ini");
   if(notify&&peer)send({type:"hangup",to:peer,payload:{reason:"bye"}});
   ringbackStopWeb("panggilan berakhir");
@@ -1863,6 +2359,36 @@ function endCall(notify){
   $("callBox").classList.add("hide");
   $("bHang").classList.add("hide");
 }
+// v0.3.14: tombol ganti tema di header — simpan pilihan, terapkan
+// kelas, lalu cat ulang saklar relay (warna OFF-nya beda per tema).
+if($("bTheme"))$("bTheme").onclick=function(){
+  try{ localStorage.setItem("d2cat-theme",themeLightWeb()?"dark":"light"); }catch(e){}
+  applyThemeWeb();
+  try{ if(typeof paintRelay==="function")paintRelay(); }catch(e){}
+};
+// v0.3.18: tombol kembali di header chat (cuma tampil di mode
+// layar chat HP) — melepas kelas inchat, kembali ke daftar.
+if($("bBack"))$("bBack").onclick=function(){
+  try{ document.documentElement.classList.remove("inchat"); }catch(e){}
+  var ab=$("appBox"); if(ab&&ab.classList)ab.classList.remove("inchat");
+};
+// v0.3.19: banner unduh APK (di atas halaman) — cuma buat browser
+// HP beneran: disembunyikan kalau sudah pernah ditutup
+// (localStorage), kalau bukan UA mobile, atau kalau halaman jalan
+// di dalam WebView (UA "; wv)") — permukaan panggilan APK memakai
+// call.html sendiri dan tidak pernah memuat halaman ini.
+(function(){
+  try{
+    var bn=$("apkBanner"); if(!bn)return;
+    if(localStorage.getItem("d2cat-apk-banner-off")==="1")return;
+    var ua=(typeof navigator!=="undefined"&&navigator.userAgent)||"";
+    if(!/Android|iPhone|iPad|iPod/i.test(ua))return;
+    if(/; wv\\)|WebView/i.test(ua))return;
+    bn.style.display="flex";
+    var bx=$("apkBannerX");
+    if(bx)bx.onclick=function(){ try{ localStorage.setItem("d2cat-apk-banner-off","1"); }catch(e){} bn.style.display="none"; };
+  }catch(e){}
+})();
 if($("mCopy"))$("mCopy").onclick=function(){ doMsgCopy(); };
 if($("mEdit"))$("mEdit").onclick=function(){ doMsgEdit(); };
 if($("mDel"))$("mDel").onclick=function(){ doMsgDelete(); };
@@ -1881,9 +2407,24 @@ document.addEventListener("visibilitychange",function(){
   if(ws&&ws.readyState===1){ send({type:"users"}); }
   else { reconnectMs=1000; scheduleReconnect(); }
 });
+// v0.3.18: BOOT — layar pertama diputuskan dari token tersimpan.
+// Markup bawaan = layar boot tampil, form login sembunyi. Token
+// ada → boot bertahan selama auth jalan (auth-ok → app, auth-error
+// → form login). Token tidak ada → boot dimatikan, form login
+// tampil. Form login tidak pernah lagi jadi cat pertama.
 (function(){
-  var tok=localStorage.getItem("d2cat-token");
-  if(tok){ connect(function(){ send({type:"auth",token:tok}); }); }
+  var tok=null;
+  try{ tok=localStorage.getItem("d2cat-token"); }catch(e){}
+  if(tok){
+    booting=true;
+    $("bootBox").classList.remove("hide");
+    $("authBox").classList.add("hide");
+    setStatus("Memulihkan sesi…");
+    connect(function(){ send({type:"auth",token:tok}); });
+  } else {
+    $("bootBox").classList.add("hide");
+    $("authBox").classList.remove("hide");
+  }
 })();
 </script></body></html>`;
 
@@ -2067,10 +2608,48 @@ async function fileUrlMint(req, env, url) {
   return jresp({ ok: true, id, url: await fileUrl(env, id) });
 }
 
+// v0.3.19: unduh APK Android resmi dari KV (binding MEDIA, kunci
+// "app/d2cat.apk" — di-upload skrip server/publish-apk.sh). Publik
+// (banner di halaman web menaut ke sini); kunci belum ada → 404
+// jujur, tidak mengarang isi.
+async function downloadApk(req, env) {
+  if (!env.MEDIA) return new Response("not found", { status: 404 });
+  const buf = await env.MEDIA.get("app/d2cat.apk", { type: "arrayBuffer" });
+  if (!buf) return new Response("not found", { status: 404 });
+  return new Response(buf, {
+    headers: {
+      "content-type": "application/vnd.android.package-archive",
+      "content-disposition": 'attachment; filename="d2cat.apk"',
+      "content-length": String(buf.byteLength),
+      "cache-control": "public, max-age=3600",
+    },
+  });
+}
+
+// v0.3.19: cek username buat langkah daftar APK (belum ada sesi —
+// frame user-exists butuh auth): terdaftar atau tidak + nama
+// tampilannya. Cuma membaca Accounts /exists; tidak membocorkan
+// apa pun selain yang memang publik (username + nama tampilan).
+async function userExistsHttp(req, env, url) {
+  const u = url.searchParams.get("u") || "";
+  if (!normName(u)) return jresp({ ok: false, error: "Username kosong" }, 400);
+  const stub = env.ACCOUNTS.get(env.ACCOUNTS.idFromName("global"));
+  const res = await stub.fetch("https://accounts/exists", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: u }),
+  });
+  const r = await res.json().catch(() => null);
+  if (!r || !r.ok) return jresp({ ok: false, error: "Cek gagal" }, 502);
+  return jresp({ ok: true, exists: !!r.exists, username: r.username || null, name: r.name || null });
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname === "/api/user-exists") return userExistsHttp(req, env, url);
     if (url.pathname === "/api/turn") return turnCreds(req, env);
+    if (url.pathname === "/download/d2cat.apk") return downloadApk(req, env);
     if (url.pathname === "/api/upload") return uploadMedia(req, env);
     if (url.pathname.startsWith("/api/file-url/")) return fileUrlMint(req, env, url);
     if (url.pathname.startsWith("/api/file/")) return getFile(req, env, url);

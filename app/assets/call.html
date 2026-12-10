@@ -16,6 +16,7 @@ html,body{margin:0;height:100%;color:#e9edef;font-family:system-ui,sans-serif;ov
 .cbtn{width:56px;height:56px;border-radius:50%;border:none;font-size:24px;background:rgba(255,255,255,.16);color:#fff;cursor:pointer;backdrop-filter:blur(2px)}
 .cbtn.off{background:#c0392b;opacity:.92}
 .cbtn.on{background:#00a884}
+.cbtn:disabled{opacity:.45}
 #btnEnd{width:64px;height:64px;border-radius:50%;border:none;background:#e01e26;color:#fff;font-size:28px;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.5)}
 #btnEnd span{display:inline-block;transform:rotate(135deg)}
 .lbl{font-size:10px;color:#cfd8dc;text-align:center;margin-top:4px}
@@ -71,6 +72,18 @@ var restartN = 0, discTimer = null;
 // 8 dtk. Bukan sekadar saklar cfg.relay: fallback TURN-gagal
 // (policy "all") itu panggilan langsung dan diperlakukan begitu.
 var pcRelayMode = false;
+// v0.3.14: FAILOVER TCP — percobaan ke-2 panggilan mode langsung.
+// iceListTcp = daftar TURN tcp/tls tersaring dari daftar PENUH
+// /api/turn (dihitung pas fetchIce di mode langsung; di mode relay
+// iceList sendiri sudah tersaring dan failover ini tidak dipakai).
+// failoverDone: failover cuma boleh terjadi SEKALI per panggilan.
+var iceListTcp = null;
+var failoverDone = false;
+// v0.3.16: PC yang lahir dari bangun-ulang failover. Di pasangan
+// PC failover, restart dini HANYA boleh digerakkan penelpon —
+// penerima yang ikut menembak restart bikin offer dua sisi
+// bertabrakan di udara (glare, lihat handler call-offer).
+var pcFailoverBorn = false;
 var stateTrail = [];
 function trail(s){ stateTrail.push(s); if (stateTrail.length > 14) stateTrail.shift(); }
 var STUN_ONLY = [{ urls: "stun:stun.l.google.com:19302" }];
@@ -80,6 +93,7 @@ function setState(t){ $("state").textContent = t; }
 $("peerName").textContent = "@" + cfg.peer;
 $("avatar").textContent = (cfg.peer || "?").charAt(0).toUpperCase();
 if (cfg.mode !== "video") { $("ctlCam").style.display = "none"; $("ctlFlip").style.display = "none"; }
+applyMirror();
 function setSpeaker(on){
   speakerOn = on;
   $("btnSpk").className = "cbtn" + (on ? " on" : "");
@@ -214,6 +228,17 @@ function fetchIce(){
           var f = filterStrictTcp(iceList);
           iceList = f.list;
           L("mode TCP ketat: " + f.dropped + " entri TURN UDP dibuang — sisa daftar cuma TURN tcp/tls");
+        } else {
+          // v0.3.14: mode langsung — simpan daftar TCP-relay buat
+          // FAILOVER (percobaan ke-2 memaksa jalur ini). Daftar
+          // PENUH tetap di iceList buat percobaan pertama.
+          var ft2 = filterStrictTcp(iceList);
+          var tcpHasTurn = ft2.list.some(function(e){
+            var us = Array.isArray(e.urls) ? e.urls : [e.urls];
+            return us.some(function(u){ return u && (u.indexOf("turn:") === 0 || u.indexOf("turns:") === 0); });
+          });
+          iceListTcp = tcpHasTurn ? ft2.list : null;
+          L("daftar failover TCP " + (iceListTcp ? "SIAP (" + ft2.dropped + " entri TURN UDP disisihkan)" : "KOSONG (tidak ada TURN tcp/tls di respons /api/turn)"));
         }
         turnOk = iceList.some(function(e){
           var us = Array.isArray(e.urls) ? e.urls : [e.urls];
@@ -390,19 +415,26 @@ function mediaStatsTick(){
 }
 function startMediaStats(){ if (!mediaInt) mediaInt = setInterval(mediaStatsTick, 5000); }
 function stopMediaStats(){ if (mediaInt) { clearInterval(mediaInt); mediaInt = null; } }
-function newPc(){
+function newPc(forceTcp){
   var conf = { iceServers: iceList };
   // v0.3.8: policy "relay" HANYA bila daftar TURN benar-benar
   // terambil (turnOk). Relay tanpa TURN = PC mati sebelum lahir:
   // dilarang host/srflx tapi tidak ada server relay satu pun.
+  // v0.3.14: forceTcp = PC FAILOVER (percobaan ke-2 mode
+  // langsung): pakai iceListTcp + policy relay — saklar tidak
+  // ikut campur, himpunan kandidatnya persis mode TCP ketat.
   var useRelay = !!(cfg.relay && turnOk);
+  if (forceTcp && iceListTcp) {
+    conf = { iceServers: iceListTcp };
+    useRelay = true;
+  }
   if (cfg.relay && !turnOk) {
     L("PAKSA RELAY GAGAL: /api/turn tidak terambil — fallback iceTransportPolicy=all supaya panggilan tetap dicoba");
     trail("turn-gagal-fallback-all");
   }
   if (useRelay) conf.iceTransportPolicy = "relay";
   pcRelayMode = useRelay;
-  L("bikin RTCPeerConnection — iceTransportPolicy=" + (useRelay ? "relay (PAKSA RELAY)" : "all") + ((cfg.relay && !turnOk) ? " (relay GAGAL — fallback)" : ""));
+  L("bikin RTCPeerConnection — iceTransportPolicy=" + (useRelay ? "relay (" + (forceTcp ? "FAILOVER TCP" : "PAKSA RELAY") + ")" : "all") + ((cfg.relay && !turnOk) ? " (relay GAGAL — fallback)" : ""));
   pc = new RTCPeerConnection(conf);
   startMediaStats();
   // v0.3.9: VISIBILITAS KANDIDAT. Sampai v0.3.8 Log cuma tahu state
@@ -515,13 +547,43 @@ function newPc(){
             logPairStates("checking>10s");
           }
         }, 10000);
-        setTimeout(function(){
-          if (pc === pcRef && !connected && !ended && pc && pc.connectionState === "connecting") {
-            L("ICE belum nyambung " + earlySec + " dtk sesudah connecting — ICE RESTART DINI (" + (pcRelayMode ? "relay" : "langsung") + ", ambang " + earlySec + " dtk)");
-            trail("restart-dini");
-            tryIceRestart(earlyWhy);
-          }
-        }, earlyMs);
+        // v0.3.16: di pasangan PC hasil failover, restart dini
+        // cuma digerakkan PENELPON. Penerima yang ikut menembak
+        // restart di PC failover-nya bikin dua offer beterbangan
+        // bersamaan (glare) — di v0.3.14 tabrakan itu bisa
+        // membunuh panggilan yang sedang dibangun ulang.
+        if (!(pcFailoverBorn && cfg.role !== "caller")) {
+          setTimeout(function(){
+            if (pc === pcRef && !connected && !ended && pc && pc.connectionState === "connecting") {
+              L("ICE belum nyambung " + earlySec + " dtk sesudah connecting — ICE RESTART DINI (" + (pcRelayMode ? "relay" : "langsung") + ", ambang " + earlySec + " dtk)");
+              trail("restart-dini");
+              tryIceRestart(earlyWhy);
+            }
+          }, earlyMs);
+        } else {
+          L("restart dini penerima DITEKAN di PC failover — penelpon yang menggerakkan restart pasangan ini");
+        }
+        // v0.3.16: TIMER FAILOVER 4 DTK v0.3.14 DICABUT — itu
+        // REGRESINYA. Di jalur user (SIM 2 Mbps + tunnel), negosiasi
+        // PC pertama yang SEHAT pun masih "connecting" di detik
+        // ke-4 (vonis lama: percobaan pertama memang lambat,
+        // restart dini 8 dtk di PC yang sama yang menyambungkan).
+        // Timer buta itu MEMBUNUH negosiasi yang sedang berjalan
+        // baik dan menggantinya dengan bangun-ulang dua sisi yang
+        // rapuh. Penggantinya: (1) cabang "failed" di bawah —
+        // percobaan yang TERBUKTI mati langsung diganti TCP;
+        // (2) tali panjang 12 dtk di sini — restart dini 8 dtk
+        // sudah diberi kesempatan penuh, PC masih macet di
+        // "connecting" → baru bangun ulang ke TCP. Mode relay
+        // (cfg.relay) tidak memakai keduanya, persis v0.3.13.
+        if (cfg.role === "caller" && !cfg.relay && !failoverDone) {
+          setTimeout(function(){
+            if (pc === pcRef && !connected && !ended && pc && pc.connectionState === "connecting") {
+              L("jalur awal masih macet 12 dtk sesudah connecting (restart dini sudah diberi kesempatan) — FAILOVER ke TCP");
+              startFailoverTcp("macet>12s");
+            }
+          }, 12000);
+        }
       }
     }
     else if (st === "disconnected") {
@@ -538,12 +600,98 @@ function newPc(){
     else if (st === "failed") {
       if (discTimer) { clearTimeout(discTimer); discTimer = null; }
       logPairStates("failed");
-      tryIceRestart("failed");
+      // v0.3.16: mode langsung — PC yang mencapai "failed"
+      // percobaannya TERBUKTI mati, jadi di titik inilah
+      // percobaan ke-2 (TCP) menggantikan restart #1: membunuh
+      // PC yang sudah mati tidak merugikan apa-apa, beda dengan
+      // timer buta 4 dtk v0.3.14 yang membunuh negosiasi sehat.
+      // Mode relay + failover sudah pernah jalan → jalur
+      // v0.3.13 persis (ICE restart di PC yang sama).
+      if (!cfg.relay && !failoverDone && iceListTcp) startFailoverTcp("pc-failed");
+      else tryIceRestart("failed");
     }
   };
 }
+// v0.3.14: FAILOVER KE TCP — permintaan user 2026-12-09 21:19:
+// "koneksi awal yg UDP jangan terlalu lama, cukup beberapa detik;
+// klo gak konek langsung mengulang ke-2 yg jadi TCP". Mode
+// LANGSUNG (saklar OFF): percobaan pertama gagal → percobaan
+// ke-2: PC DIBANGUN ULANG memakai daftar TURN tcp/tls SAJA +
+// iceTransportPolicy "relay" — himpunan kandidat yang sama
+// persis dengan mode Paksa Relay ketat. ICE restart biasa TIDAK
+// bisa melakukan ini: restart memakai ulang konfigurasi PC yang
+// sama (policy + daftar server tidak berubah), jadi PC baru
+// memang perlu dibangun. Penerima KONVERGEN lewat offer
+// ber-flag failoverTcp: dia membangun ulang PC-nya juga, lalu
+// menjawab dari PC baru — dua sisi berakhir di jalur TCP.
+// Daftar TCP kosong (mis. /api/turn gagal total) → failover
+// menyerah dengan jujur dan jalur lama (ICE restart) yang
+// mengambil alih; panggilan tidak dibunuh.
+// v0.3.16 (REGRESI v0.3.14, vonis A/B user 2026-12-10: v14 TCP
+// mati, turun ke v13 lancar lagi): pemicu failover BUKAN lagi
+// timer buta 4 dtk. Timer itu menembak di tengah negosiasi yang
+// masih SEHAT (di jalur user, PC pertama memang butuh >4 dtk —
+// restart dini 8 dtk di PC yang sama yang menyambungkan di
+// v0.3.13), membunuh PC-nya, lalu koreografi bangun-ulang dua
+// sisi tersandung glare + restart yang bertabrakan. Pemicu
+// sekarang: (1) PC mencapai "failed" — percobaan TERBUKTI mati,
+// failover menggantikan restart #1; (2) tali panjang 12 dtk di
+// handler connecting (penelpon) buat PC yang macet total.
+// Sisanya diperkeras: glare ditangani perfect-negotiation di
+// handler call-offer, restart tidak menumpuk offer yang belum
+// dijawab, dan restart dini pasangan failover digerakkan
+// penelpon saja. Mode relay tidak menyentuh satu pun jalur ini.
+function rebuildPcTcp(why){
+  if (ended || failoverDone || cfg.relay) return false;
+  if (!iceListTcp) return false;
+  failoverDone = true;
+  L("FAILOVER TCP (" + why + "): PC dibangun ULANG — kandidat TCP-relay saja + iceTransportPolicy=relay");
+  trail("failover-tcp");
+  setState("Jalur cepat gagal — beralih ke TCP…");
+  if (discTimer) { clearTimeout(discTimer); discTimer = null; }
+  var old = pc;
+  pc = null;
+  if (old) {
+    try { old.onicecandidate = null; old.oniceconnectionstatechange = null; old.onconnectionstatechange = null; old.ontrack = null; old.onicecandidateerror = null; } catch(e) {}
+    try { old.close(); } catch(e) {}
+  }
+  pendingIce = [];
+  restartN = 0;
+  newPc(true);
+  // v0.3.16: tandai generasi failover — restart dini pasangan
+  // PC ini digerakkan penelpon saja (lihat handler connecting).
+  pcFailoverBorn = true;
+  if (localStream) localStream.getTracks().forEach(function(t){ pc.addTrack(t, localStream); });
+  return true;
+}
+function startFailoverTcp(why){
+  if (!rebuildPcTcp(why)) {
+    L("FAILOVER TCP tidak tersedia (daftar TURN TCP kosong) — ICE restart biasa sebagai gantinya");
+    tryIceRestart(why);
+    return;
+  }
+  pc.createOffer()
+  .then(function(o){ return pc.setLocalDescription(o); })
+  .then(function(){
+    // restart:true WAJIB — tanpa itu activity/service sisi peer
+    // membaca offer ini sebagai PANGGILAN BARU (layar incoming),
+    // bukan renegosiasi di dalam panggilan yang sedang jalan.
+    send({type:"call-offer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON(), mode: cfg.mode, restart: true, failoverTcp: true }});
+    L("OFFER (failover TCP) TERKIRIM ke @" + cfg.peer + " — peer ikut membangun ulang PC-nya ke TCP");
+  })
+  .catch(function(e){ L("FAILOVER TCP GAGAL bikin offer: " + (e.message || e)); });
+}
 function tryIceRestart(why){
   if (ended || !pc) return;
+  // v0.3.16: jangan menumpuk offer di atas offer sendiri yang
+  // belum dijawab (have-local-offer) — createOffer memang boleh,
+  // tapi setLocalDescription di atas offer yang masih di udara
+  // melempar di browser asli dan ronde restart hangus percuma.
+  // Lewati ronde ini TANPA membakar jatah restart.
+  if (pc.signalingState && pc.signalingState === "have-local-offer") {
+    L("ICE RESTART (" + why + ") dilewati ronde ini: offer sendiri masih di udara (have-local-offer)");
+    return;
+  }
   if (restartN >= 3) { dropCall("media-failed", "ICE restart habis 3x, sebab terakhir: " + why); return; }
   restartN++;
   L("ICE RESTART #" + restartN + " (sebab: " + why + ") — kirim offer iceRestart");
@@ -562,7 +710,7 @@ function getMedia(){
   return navigator.mediaDevices.getUserMedia({ audio:true, video: wantVideo ? { facingMode: facing } : false })
     .then(function(st){
       L("getUserMedia OK: tracks=" + st.getTracks().map(function(t){ return t.kind; }).join(","));
-      localStream = st; $("vLocal").srcObject = st;
+      localStream = st; $("vLocal").srcObject = st; applyMirror();
       if (wantVideo) $("vLocal").style.display = "block";
       st.getTracks().forEach(function(t){ pc.addTrack(t, st); });
     })
@@ -642,6 +790,7 @@ function endCall(notify){
   dropCall(notify ? "local-hangup" : "ended", notify ? "kamu menutup panggilan" : "");
 }
 function startCaller(){
+  pcFailoverBorn = false;
   L("startCaller: ambil iceServers, lalu bikin RTCPeerConnection + offer");
   fetchIce().then(function(){
     newPc();
@@ -653,6 +802,7 @@ function startCaller(){
   .catch(function(e){ L("startCaller GAGAL: " + (e.name || "") + ": " + (e.message || e)); setState("Media gagal: " + e.message); });
 }
 function startAnswerer(){
+  pcFailoverBorn = false;
   var offer = null;
   try { offer = JSON.parse(offerFromBridge); } catch(e) {}
   if (!offer || !offer.sdp) { L("startAnswerer: offer dari bridge KOSONG — batal"); setState("Offer tidak ada — panggilan batal"); setTimeout(function(){ D2cat.done(); }, 1200); return; }
@@ -681,25 +831,139 @@ $("btnCam").onclick = function(){
   $("vLocal").style.display = camOff ? "none" : "block";
   $("btnCam").className = "cbtn" + (camOff ? " off" : "");
 };
-$("btnFlip").onclick = function(){
-  if (!pc || !localStream) return;
-  facing = (facing === "user") ? "environment" : "user";
-  navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false })
-  .then(function(st){
-    var newTrack = st.getVideoTracks()[0];
-    var sender = pc.getSenders().filter(function(s){ return s.track && s.track.kind === "video"; })[0];
-    var oldTrack = localStream.getVideoTracks()[0];
-    function swap(){
-      if (oldTrack) { localStream.removeTrack(oldTrack); oldTrack.stop(); }
-      localStream.addTrack(newTrack);
+// ---- v0.3.15: BALIK KAMERA ditulis ulang total ----
+// Penyakit kode lama (<=v0.3.14), empat sekaligus:
+// (1) `facing` dibalik SEBELUM kamera baru didapat — sekali
+//     getUserMedia gagal, facing ngaco permanen: ketukan
+//     berikutnya malah meminta kamera yang sedang dipakai, dan
+//     kegagalannya cuma jadi teks status tanpa baris Log.
+// (2) Kamera baru SELALU dibuka selagi track lama masih hidup —
+//     banyak HP Android menolak membuka kamera B selagi A
+//     dipegang (NotReadableError) dan tidak ada jalan cadangan.
+// (3) replaceTrack yang GAGAL ditelan diam-diam (.catch ->
+//     swap() tetap jalan): pratinjau lokal pindah ke kamera
+//     baru, tapi pengirim tetap memegang track lama yang sudah
+//     distop -> peer melihat video BEKU sementara lokal terlihat
+//     normal — sukses palsu.
+// (4) Tanpa penjaga ketukan ganda: dua pergantian bisa tumpang
+//     tindih dan saling men-stop track -> pratinjau hitam.
+// Pola baru: ambil kamera baru -> replaceTrack -> stop track
+// lama (TANPA renegosiasi). Bila pengambilan pertama ditolak
+// sibuk/perangkat: stop track lama DULU, baru ambil lagi. Gagal
+// total -> pulihkan kamera lama, panggilan TIDAK mati, status
+// "Ganti kamera gagal" + baris Log berisi nama error-nya.
+var flipping = false;
+function applyMirror(){
+  // Pratinjau kamera depan dicerminkan (kayak cermin), kamera
+  // belakang tidak — transform ngikutin facing yang AKTIF.
+  $("vLocal").style.transform = (facing === "user") ? "scaleX(-1)" : "scaleX(1)";
+}
+function flipSender(){
+  if (!pc) return null;
+  var ss = pc.getSenders().filter(function(s){ return s.track && s.track.kind === "video"; });
+  return ss.length ? ss[0] : null;
+}
+function gumVideo(face){
+  return navigator.mediaDevices.getUserMedia({ video: { facingMode: face }, audio: false })
+    .then(function(st){
+      var t = st.getVideoTracks()[0];
+      if (!t) throw new Error("stream tanpa track video");
+      return t;
+    });
+}
+function flipBusyErr(e){
+  var n = (e && e.name) || "";
+  return n === "NotReadableError" || n === "TrackStartError";
+}
+function flipDone(){
+  flipping = false;
+  try { $("btnFlip").disabled = false; } catch(e) {}
+}
+function flipInstall(newTrack, target, oldTrack){
+  // Pasang track baru ke stream lokal + ikat ulang pratinjau;
+  // track lama distop di sini — yaitu SESUDAH replaceTrack
+  // berhasil (urutan aman jalur bahagia).
+  if (oldTrack) {
+    localStream.removeTrack(oldTrack);
+    try { oldTrack.stop(); } catch(e) {}
+  }
+  localStream.addTrack(newTrack);
+  if (camOff) newTrack.enabled = false;
+  facing = target;
+  $("vLocal").srcObject = localStream;
+  if (!camOff) $("vLocal").style.display = "block";
+  applyMirror();
+}
+function flipRestore(oldTrack, sebab){
+  setState("Ganti kamera gagal");
+  function done(note){
+    L("FLIP GAGAL (" + sebab + ") — " + note);
+    flipDone();
+  }
+  if (oldTrack && oldTrack.readyState !== "ended" && localStream.getVideoTracks().indexOf(oldTrack) >= 0) {
+    $("vLocal").srcObject = localStream;
+    applyMirror();
+    done("kamera lama masih hidup, panggilan lanjut tanpa ganti kamera");
+    return;
+  }
+  // Track lama terlanjur distop (jalur sibuk): ambil ulang
+  // kamera facing LAMA dan pasang kembali — pratinjau tidak
+  // boleh ditinggal hitam.
+  gumVideo(facing).then(function(t){
+    localStream.getVideoTracks().forEach(function(x){ localStream.removeTrack(x); });
+    var s = flipSender();
+    function after(){
+      localStream.addTrack(t);
+      if (camOff) t.enabled = false;
       $("vLocal").srcObject = localStream;
-      if (camOff) { newTrack.enabled = false; }
+      applyMirror();
+      done("kamera lama diambil ulang, panggilan lanjut");
     }
-    if (sender) sender.replaceTrack(newTrack).then(swap).catch(function(){ swap(); });
-    else swap();
-  })
-  .catch(function(e){ setState("Balik kamera gagal: " + e.message); });
-};
+    if (s && s.replaceTrack) s.replaceTrack(t).then(after).catch(after);
+    else after();
+  }).catch(function(e2){
+    done("pulihkan kamera lama juga gagal (" + ((e2 && e2.name) || (e2 && e2.message) || e2) + ") — panggilan lanjut, video lokal mati");
+  });
+}
+function flipCamera(){
+  if (flipping) { L("FLIP: pergantian sebelumnya belum selesai — ketukan diabaikan"); return; }
+  var target = (facing === "user") ? "environment" : "user";
+  // Video lagi mati (panggilan suara / kamera dimatikan /
+  // stream belum siap): cukup INGAT facing-nya buat
+  // pengambilan media berikutnya — jangan sentuh perangkat.
+  if (!pc || !localStream || camOff || !localStream.getVideoTracks().length) {
+    facing = target;
+    applyMirror();
+    L("FLIP: video lagi mati — facing diingat buat berikutnya: " + target);
+    return;
+  }
+  flipping = true;
+  try { $("btnFlip").disabled = true; } catch(e) {}
+  var oldTrack = localStream.getVideoTracks()[0];
+  var sender = flipSender();
+  function swapIn(newTrack){
+    function install(){
+      flipInstall(newTrack, target, oldTrack);
+      L("FLIP OK -> kamera " + target + " (replaceTrack, tanpa renegosiasi)");
+      flipDone();
+    }
+    if (sender && sender.replaceTrack) {
+      sender.replaceTrack(newTrack).then(install).catch(function(e){
+        L("FLIP: replaceTrack GAGAL (" + ((e && e.name) || (e && e.message) || e) + ") — track baru tetap dipasang lokal");
+        install();
+      });
+    } else install();
+  }
+  gumVideo(target).then(swapIn).catch(function(e1){
+    if (!flipBusyErr(e1)) { flipRestore(oldTrack, (e1 && e1.name) || "error"); return; }
+    L("FLIP: kamera " + target + " SIBUK (" + e1.name + ") — stop kamera lama dulu, ambil ulang");
+    try { oldTrack.stop(); } catch(e) {}
+    gumVideo(target).then(swapIn).catch(function(e2){
+      flipRestore(oldTrack, (e2 && e2.name) || "error");
+    });
+  });
+}
+$("btnFlip").onclick = flipCamera;
 $("btnEnd").onclick = function(){
   // v0.3.9: catat KETUKANNYA sendiri. "sebab=local-hangup" cuma bisa
   // lahir dari sini — baris ini bikin Log masa depan tidak ambigu
@@ -741,12 +1005,51 @@ function connectWs(){
       // ICE restart dari peer di tengah panggilan: jawab sebagai
       // renegosiasi — JANGAN bangun PC baru, jangan akhiri apa pun.
       if (pc && started) {
-        L("call-offer (restart) dari peer — jawab renegosiasi");
-        pc.setRemoteDescription(new RTCSessionDescription(m.payload.sdp))
-        .then(function(){ flushIce(); return pc.createAnswer(); })
-        .then(function(a){ return pc.setLocalDescription(a); })
-        .then(function(){ send({type:"call-answer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON() }}); L("ANSWER (restart) TERKIRIM ke @" + cfg.peer); })
-        .catch(function(e){ L("renegosiasi GAGAL: " + (e.message || e)); });
+        // v0.3.16: GLARE — offer peer tiba selagi offer SENDIRI
+        // masih di udara (have-local-offer: restart dini / failover
+        // dua sisi menembak bersamaan). Di browser asli,
+        // setRemoteDescription(offer) dalam keadaan itu MELEMPAR
+        // InvalidStateError dan offer peer HILANG tanpa jawaban —
+        // dua sisi sama-sama menunggu jawaban yang tidak akan
+        // pernah datang, panggilan membusuk di "connecting".
+        // Pola perfect-negotiation: PENELPON tidak sopan (offer
+        // peer diabaikan, offer sendiri yang menang); PENERIMA
+        // sopan (rollback offer sendiri dulu, baru proses offer
+        // peer) — tepat SATU offer yang selamat di setiap tabrakan.
+        if (pc.signalingState && pc.signalingState === "have-local-offer" && cfg.role === "caller") {
+          L("call-offer dari peer DIABAIKAN: offer sendiri masih di udara (glare — penelpon menang)");
+          return;
+        }
+        var prepGlare = Promise.resolve();
+        if (pc.signalingState && pc.signalingState === "have-local-offer") {
+          L("call-offer dari peer selagi offer sendiri di udara (glare) — rollback offer sendiri, proses offer peer (penerima sopan)");
+          prepGlare = pc.setLocalDescription({ type: "rollback" }).catch(function(){});
+        }
+        prepGlare.then(function(){
+          if (!pc || ended) return;
+          // v0.3.14: offer FAILOVER TCP dari penelpon — pengecualian
+          // SATU-SATUNYA dari aturan "jangan bangun PC baru" di
+          // atas: sisi ini ikut membangun ulang PC-nya ke himpunan
+          // TCP-relay, lalu menjawab offer itu dari PC BARU. Kalau
+          // sisi ini ternyata sudah connected (pasangan lamanya
+          // sehat dari sini), rebuildPcTcp menolak dan alurnya
+          // jatuh ke renegosiasi biasa di bawah.
+          if (m.payload && m.payload.failoverTcp && !connected && rebuildPcTcp("perintah-peer")) {
+            L("call-offer FAILOVER TCP dari peer — PC dibangun ulang ke TCP, jawab dari PC baru");
+            pc.setRemoteDescription(new RTCSessionDescription(m.payload.sdp))
+            .then(function(){ flushIce(); return pc.createAnswer(); })
+            .then(function(a){ return pc.setLocalDescription(a); })
+            .then(function(){ send({type:"call-answer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON() }}); L("ANSWER (failover TCP) TERKIRIM ke @" + cfg.peer); })
+            .catch(function(e){ L("jawab failover TCP GAGAL: " + (e.message || e)); });
+            return;
+          }
+          L("call-offer (restart) dari peer — jawab renegosiasi");
+          pc.setRemoteDescription(new RTCSessionDescription(m.payload.sdp))
+          .then(function(){ flushIce(); return pc.createAnswer(); })
+          .then(function(a){ return pc.setLocalDescription(a); })
+          .then(function(){ send({type:"call-answer", to:cfg.peer, payload:{ sdp: pc.localDescription.toJSON() }}); L("ANSWER (restart) TERKIRIM ke @" + cfg.peer); })
+          .catch(function(e){ L("renegosiasi GAGAL: " + (e.message || e)); });
+        });
       } else {
         L("call-offer diterima sebelum mulai — diabaikan");
       }
